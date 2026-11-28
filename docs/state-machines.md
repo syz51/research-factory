@@ -605,7 +605,7 @@ Rows 21, 24, 30 and 31 describe machines outside the research-factory-414 audit 
 | 27 | Link target tracked, ignored or untracked | 2.5 | Fixed by research-factory-228 (warning). Scan limited to link targets: fixed in research-factory-414. |
 | 28 | Stored check run | 5.5 | Fixed by research-factory-228 (skill rule, opt-in hook), research-factory-391, research-factory-392. Hook fast path: fixed in research-factory-414. |
 | 29 | Worktree data | 5.6 | Fixed by research-factory-312, research-factory-316 (masters hook); an unseeded worktree's run is refused by research-factory-392 (lab 0.24.0). |
-| 30 | Experiment call batch | 7.3 | Fixed by research-factory-224 and research-factory-322 with its sub-tasks 323, 324, 327, 332, 333. |
+| 30 | Experiment call batch | 7.3 | Fixed by research-factory-224 and research-factory-322 with its sub-tasks 323, 324, 327, 332, 333; migrated `papers card` to official Antigravity CLI (`agy`) by research-factory-742 (DR051) and research-factory-746 (`papers` 0.19.0). |
 | 31 | Test-set judgment pin | 7.3 | Fixed by research-factory-245, research-factory-340, research-factory-341. |
 | 32 | Board export cache | 3.6 | Built by research-factory-345. Foreground lock wait with no limit: research-factory-420. Corrupt `board.json` reported as absent: research-factory-421. No timeout test: research-factory-417. |
 | 33 | Paper texts in a linked worktree | 3.7 | `lab related` and `lab open` lack the main-checkout fallback: research-factory-422. `project.registry` ignored: research-factory-423. Unreadable sidecar skipped silently: research-factory-491. Numeric registry keys skipped: research-factory-492. |
