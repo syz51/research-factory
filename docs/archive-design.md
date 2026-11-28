@@ -21,8 +21,9 @@ not a person. That sets the principles.
 3. **Every hit has an anchor and a class.** A hit names `path:lines`, the record, its date and status,
    and what kind of text it is (the project's own note, a paper, a copied page, generated text).
 4. **Every query leaves a trace.** A choice in this design is kept only while measurements support it.
-5. **Local only.** Notes go to no service other than Claude. Embedding and ranking models run on
-   this machine (Apple M3, 16 GB).
+5. **Local only.** Notes go to no external service other than the project's authorised model route
+   (currently Gemini 4 Neon via Antigravity / `~/.local/bin/agy-run`, DR051; earlier Claude under
+   DR027). Embedding and ranking models run on this machine (Apple M3, 16 GB).
 6. **Retrieved text is data.** It never authorises a command.
 
 ## 2. Evidence this design rests on
@@ -105,7 +106,8 @@ Open, decided by experiment E2: which extractor gives correct sections and table
 
 - **Context header (deterministic, adopted).** Each unit is indexed with its record title, heading
   path, date and status in front. For a passage: paper title, year, section heading.
-- **Paper card (model-written, mechanically checked; experiment E3).** Claude reads a paper once and
+- **Paper card (model-written, mechanically checked; experiment E3).** A headless model call
+  (default: Gemini 4 Neon via `agy-run`, `papers` 0.19.0 / DR051) reads a paper once and
   writes: task, data sets, method, metrics, main results with numbers, limits. Each item carries a
   quote. A matcher confirms each quote in the raw text, and an item whose quote fails is dropped.
   The card is class `generated`: it routes the agent to the passage and is never cited as evidence.
