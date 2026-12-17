@@ -376,6 +376,10 @@ enum LessonCommand {
         body: String,
         #[arg(long, value_enum, default_value_t = Status::Observed)]
         status: Status,
+        /// Adoption date (`YYYY-MM-DD`) or RFC 3339 timestamp when `--status adopted`
+        /// (default: today's date in the project's time zone).
+        #[arg(long, value_name = "DATE|RFC3339")]
+        adopted: Option<String>,
     },
     /// List lessons.
     List {
@@ -394,6 +398,10 @@ enum LessonCommand {
         /// Allow `verified` without an `improved` verdict (the note must cite the evidence).
         #[arg(long)]
         force: bool,
+        /// Adoption date (`YYYY-MM-DD`) or RFC 3339 timestamp when setting status to `adopted`
+        /// from a non-active status (default: today's date in the project's time zone).
+        #[arg(long, value_name = "DATE|RFC3339")]
+        adopted: Option<String>,
     },
     /// Mark a check-run lesson's introduced findings as reviewed, for those that
     /// cannot be fixed: `lab evaluate` then counts only findings introduced
@@ -535,12 +543,13 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 brief::render(
                     &project.name,
                     &project.today().to_string(),
+                    &project.tz,
                     &lessons,
                     &runs,
                     &checks,
                     &tags,
                     n,
-                    measurements.as_deref()
+                    measurements.as_deref(),
                 ),
                 archive.unwrap_or_default()
             );
@@ -1355,6 +1364,7 @@ fn retro_cmd(
                     tool: tool.clone(),
                     rule: rule.clone(),
                 }),
+                bound: None,
                 created: today.clone(),
                 updated: today.clone(),
                 adopted: None,
@@ -1382,9 +1392,9 @@ struct Evidence<'p> {
     runs: Vec<check::Run>,
     agent: AgentFiles,
     sessions: Result<Vec<retro::Session>, String>,
-    /// The dates of the commits a replay can check (`Inputs::commit_dates`),
-    /// read from git when a lesson first needs them.
-    commit_dates: std::cell::OnceCell<Option<Vec<jiff::civil::Date>>>,
+    /// The distinct committer times of the commits a replay can check
+    /// (`Inputs::commit_times`), read from git when a lesson first needs them.
+    commit_times: std::cell::OnceCell<Option<Vec<jiff::Timestamp>>>,
 }
 
 impl<'p> Evidence<'p> {
@@ -1396,7 +1406,7 @@ impl<'p> Evidence<'p> {
             runs: check::history_with_replays(project)?,
             sessions: agent_sessions(project, &agent),
             agent,
-            commit_dates: std::cell::OnceCell::new(),
+            commit_times: std::cell::OnceCell::new(),
         })
     }
 
@@ -1412,21 +1422,19 @@ impl<'p> Evidence<'p> {
             runs: &self.runs,
             configured: &configured,
             findings: &self.agent.findings,
+            agent_findings_read: self.agent.path.is_some() && self.agent.note.is_none(),
             sessions: self.sessions.as_deref().map_err(String::as_str),
             settings: &self.project.lab.evaluate,
-            commit_dates: &|| self.commit_dates().as_deref(),
+            commit_times: &|| self.commit_times().as_deref(),
         };
         evaluate::evaluate(lesson, &inputs, |t| self.project.date_of(t).ok())
     }
 
-    fn commit_dates(&self) -> &Option<Vec<jiff::civil::Date>> {
-        self.commit_dates.get_or_init(|| {
+    fn commit_times(&self) -> &Option<Vec<jiff::Timestamp>> {
+        self.commit_times.get_or_init(|| {
             let times = replay::commit_times(&self.project.root)?;
-            let dates: std::collections::BTreeSet<_> = times
-                .into_iter()
-                .map(|t| t.to_zoned(self.project.tz.clone()).date())
-                .collect();
-            Some(dates.into_iter().collect())
+            let sorted: std::collections::BTreeSet<_> = times.into_iter().collect();
+            Some(sorted.into_iter().collect())
         })
     }
 
@@ -1526,12 +1534,18 @@ fn lesson(project: &Project, cmd: LessonCommand) -> Result<ExitCode, String> {
             evidence,
             body,
             status,
+            adopted,
         } => {
-            let today = project.today().to_string();
-            let adopted = status.active().then(|| today.clone());
             if status == Status::Verified {
                 return Err("a new lesson cannot start as verified".into());
             }
+            if adopted.is_some() && !status.active() {
+                return Err("--adopted can only be used with --status adopted".into());
+            }
+            let today = project.today().to_string();
+            let adopted = status
+                .active()
+                .then(|| adopted.unwrap_or_else(|| today.clone()));
             let meta = Meta {
                 id,
                 title,
@@ -1541,6 +1555,7 @@ fn lesson(project: &Project, cmd: LessonCommand) -> Result<ExitCode, String> {
                 tags,
                 rule,
                 metric,
+                bound: None,
                 created: today.clone(),
                 updated: today,
                 reviewed: None,
@@ -1574,6 +1589,7 @@ fn lesson(project: &Project, cmd: LessonCommand) -> Result<ExitCode, String> {
             status,
             note,
             force,
+            adopted,
         } => {
             let mut all = lessons::load(&dir)?;
             let lesson = all
@@ -1597,7 +1613,12 @@ fn lesson(project: &Project, cmd: LessonCommand) -> Result<ExitCode, String> {
                     ));
                 }
             }
-            lesson.transition(status, &note, &project.today().to_string())?;
+            lesson.transition(
+                status,
+                &note,
+                &project.today().to_string(),
+                adopted.as_deref(),
+            )?;
             lessons::save(lesson)?;
             println!("{} is now {}", id, status.as_str());
         }
