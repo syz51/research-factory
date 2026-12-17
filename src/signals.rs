@@ -208,28 +208,44 @@ fn measured(e: &Evaluation) -> String {
 }
 
 fn summary(e: &Evaluation) -> String {
-    let mut s = format!(
-        "{} n {} → {}",
-        e.metric.as_deref().unwrap_or("-"),
-        e.before.n,
-        e.after.n
-    );
-    match (e.before.rate, e.after.rate) {
-        (Some(b), Some(a)) if e.unit == Some(Unit::Interval) => {
-            let _ = write!(
-                s,
-                ", {:.2} → {:.2} per 100 new {}",
-                b * 100.0,
-                a * 100.0,
-                e.measure_plural()
-            );
+    let metric = e.metric.as_deref().unwrap_or("-");
+    let post_only = e.method == Some(Method::PostAdoptionBound) && e.before.n == 0;
+    let mut s = if post_only {
+        format!("{metric} n {} after", e.after.n)
+    } else {
+        format!("{metric} n {} → {}", e.before.n, e.after.n)
+    };
+    if post_only {
+        if let Some(a) = e.after.rate {
+            let _ = write!(s, ", {:.1}% of sessions", a * 100.0);
+        } else if let (Some(med), Some(mean)) = (e.after.median, e.after.mean) {
+            let _ = write!(s, ", median {med:.2}, mean {mean:.2}");
+        } else if let Some(mean) = e.after.mean {
+            let _ = write!(s, ", mean {mean:.2}");
         }
-        (Some(b), Some(a)) => {
-            let _ = write!(s, ", {:.1}% → {:.1}% of sessions", b * 100.0, a * 100.0);
-        }
-        _ => {
-            if let (Some(b), Some(a)) = (e.before.mean, e.after.mean) {
-                let _ = write!(s, ", mean {b:.2} → {a:.2}");
+    } else {
+        match (e.before.rate, e.after.rate) {
+            (Some(b), Some(a)) if e.unit == Some(Unit::Interval) => {
+                let _ = write!(
+                    s,
+                    ", {:.2} → {:.2} per 100 new {}",
+                    b * 100.0,
+                    a * 100.0,
+                    e.measure_plural()
+                );
+            }
+            (Some(b), Some(a)) => {
+                let _ = write!(s, ", {:.1}% → {:.1}% of sessions", b * 100.0, a * 100.0);
+            }
+            _ => {
+                if let (Some(b), Some(a)) = (e.before.median, e.after.median)
+                    && e.method == Some(Method::PostAdoptionBound)
+                {
+                    let _ = write!(s, ", median {b:.2} → {a:.2}");
+                }
+                if let (Some(b), Some(a)) = (e.before.mean, e.after.mean) {
+                    let _ = write!(s, ", mean {b:.2} → {a:.2}");
+                }
             }
         }
     }
@@ -1136,7 +1152,10 @@ mod tests {
             breached[0].body.contains("- Bound: median <= 2")
                 && breached[0]
                     .body
-                    .contains("breached the declared bound (median <= 2)"),
+                    .contains("breached the declared bound (median <= 2)")
+                && breached[0].body.contains(
+                    "agentprof:session.rereads n 10 after, median 4.00, mean 4.50, post-adoption bound"
+                ),
             "{}",
             breached[0].body
         );

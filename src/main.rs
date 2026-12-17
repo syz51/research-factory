@@ -1422,6 +1422,7 @@ impl<'p> Evidence<'p> {
             runs: &self.runs,
             configured: &configured,
             findings: &self.agent.findings,
+            agent_findings_read: self.agent.path.is_some() && self.agent.note.is_none(),
             sessions: self.sessions.as_deref().map_err(String::as_str),
             settings: &self.project.lab.evaluate,
             commit_times: &|| self.commit_times().as_deref(),

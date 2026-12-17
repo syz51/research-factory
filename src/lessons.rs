@@ -414,6 +414,16 @@ impl Lesson {
                 "`adopted` can only be set when adopting a lesson from a non-active status".into(),
             );
         }
+        if !valid_date(date) {
+            return Err(format!("`updated` must be YYYY-MM-DD, got `{date}`"));
+        }
+        if let Some(a) = adopted
+            && AdoptedAt::parse(a).is_none()
+        {
+            return Err(format!(
+                "`adopted` must be YYYY-MM-DD or an RFC 3339 timestamp, got `{a}`"
+            ));
+        }
         // Status moves forward. Two moves back are allowed: a retired lesson
         // reopens at any status, and a verified lesson returns to adopted when
         // later evidence no longer shows it helps. Any other way back goes
@@ -841,6 +851,22 @@ mod tests {
             parsed.meta.adopted.as_deref(),
             Some("2026-11-07T14:30:00+09:00")
         );
+
+        // Failed transition with an invalid `adopted` timestamp leaves the lesson untouched.
+        let mut untouched = Lesson {
+            path: dir.path().join("untouched.md"),
+            meta: meta("untouched"),
+            body: "\nBody.\n".into(),
+        };
+        let before_meta = untouched.meta.clone();
+        let before_body = untouched.body.clone();
+        assert!(
+            untouched
+                .transition(Status::Adopted, "adopt", "2026-11-08", Some("not-a-time"))
+                .is_err()
+        );
+        assert_eq!(untouched.meta, before_meta);
+        assert_eq!(untouched.body, before_body);
 
         // `created` and `updated` stay YYYY-MM-DD.
         let bad_created = raw.replace("created: 2026-11-07", "created: 2026-11-07T14:30:00Z");

@@ -487,6 +487,8 @@ pub struct Inputs<'a> {
     pub configured: &'a [&'a str],
     /// Agent-session findings (`rf.finding/1` from agentprof).
     pub findings: &'a [Finding],
+    /// Whether the configured agent-session findings file existed and was read.
+    pub agent_findings_read: bool,
     /// Agent sessions, or why they could not be read.
     pub sessions: Result<&'a [Session], &'a str>,
     pub settings: &'a EvaluateConfig,
@@ -661,7 +663,10 @@ pub fn evaluate(
         );
     }
     if inputs.findings.iter().any(|f| f.tool == metric.tool)
-        || (lesson.meta.bound.is_some() && inputs.sessions.is_ok())
+        || (lesson.meta.bound.is_some()
+            && metric.tool == "agentprof"
+            && inputs.agent_findings_read
+            && inputs.sessions.is_ok())
     {
         return sessions(e, metric, None, lesson.meta.bound.as_ref(), inputs, place);
     }
@@ -1418,7 +1423,7 @@ fn earlier_time(a: &str, b: &str) -> bool {
 fn format_bound_breach(label: &str, op: &str, observed: f64, limit: f64) -> String {
     let obs_s = num(Some(observed));
     let lim_s = num(Some(limit));
-    if obs_s == lim_s {
+    if obs_s == lim_s || obs_s.parse::<f64>().ok() == lim_s.parse::<f64>().ok() {
         format!("{label} {observed} {op} {limit}")
     } else {
         format!("{label} {obs_s} {op} {lim_s}")
@@ -1923,6 +1928,7 @@ mod tests {
             runs: &[],
             configured: &[],
             findings,
+            agent_findings_read: true,
             sessions: Ok(sessions),
             settings: cfg,
             commit_times: &|| None,
@@ -2338,6 +2344,7 @@ mod tests {
                 runs: &[],
                 configured: &[],
                 findings: &f,
+                agent_findings_read: true,
                 sessions: Err("sessions.jsonl: not found"),
                 settings: &EvaluateConfig::default(),
                 commit_times: &|| None,
@@ -2502,6 +2509,7 @@ mod tests {
                     runs: &runs,
                     configured,
                     findings: &[],
+                    agent_findings_read: false,
                     sessions: Err("none"),
                     settings: &cfg,
                     commit_times: &|| None,
@@ -2582,6 +2590,7 @@ mod tests {
                 runs,
                 configured: &["claims"],
                 findings: &[],
+                agent_findings_read: false,
                 sessions: Err("none"),
                 settings: &cfg,
                 commit_times: &|| None,
@@ -2907,6 +2916,7 @@ mod tests {
                 runs,
                 configured: &["claims"],
                 findings: &[],
+                agent_findings_read: false,
                 sessions: Err("none"),
                 settings: &cfg,
                 commit_times: &|| ts.as_deref(),
@@ -3257,6 +3267,7 @@ mod tests {
                 runs: &runs,
                 configured: &["claims"],
                 findings: &[],
+                agent_findings_read: false,
                 sessions: Err("none"),
                 settings: &cfg,
                 commit_times: &|| None,
@@ -3722,6 +3733,7 @@ mod tests {
                 runs: &runs,
                 configured: &["claims"],
                 findings: &[],
+                agent_findings_read: false,
                 sessions: Err("none"),
                 settings: &cfg,
                 commit_times: &|| None,
@@ -3858,6 +3870,7 @@ mod tests {
                 runs: &runs,
                 configured: &["claims"],
                 findings: &[],
+                agent_findings_read: false,
                 sessions: Err("none"),
                 settings: &cfg_runs,
                 commit_times: &|| Some(&commits),
@@ -4087,6 +4100,43 @@ mod tests {
             e_missing.reason
         );
 
+        // Near-integer breach does not print contradictory `mean 2.00 > 2`.
+        let near = vec![
+            session(
+                "claude",
+                "main",
+                "s1",
+                "2026-11-07T10:00:00Z",
+                r#","rereads":2"#,
+            ),
+            session(
+                "claude",
+                "main",
+                "s2",
+                "2026-11-07T11:00:00Z",
+                r#","rereads":2"#,
+            ),
+            session(
+                "claude",
+                "main",
+                "s3",
+                "2026-11-07T12:00:00Z",
+                r#","rereads":2.003"#,
+            ),
+        ];
+        let mut near_lesson = lesson("agentprof:session.rereads", "2026-11-07T09:00:00Z");
+        near_lesson.meta.bound = Some(Bound {
+            max_mean: Some(2.0),
+            ..Bound::default()
+        });
+        let e_near = run_eval(&near_lesson, &near, &[], &cfg);
+        assert_eq!(e_near.verdict, Verdict::Worse);
+        assert!(
+            e_near.reason.as_deref().unwrap().contains("mean 2.001 > 2"),
+            "{:?}",
+            e_near.reason
+        );
+
         // JSON round-trip preserves `method: "post-adoption-bound"` and `bound`.
         let json = serde_json::to_string(&e_bad).unwrap();
         assert!(json.contains(r#""method":"post-adoption-bound""#), "{json}");
@@ -4137,6 +4187,31 @@ mod tests {
             e_breach.reason
         );
 
+        // Without a readable agent_findings file, or with a mistyped/check tool that has
+        // never reported a finding, a rate bound is unmeasurable instead of passing at 0%.
+        let e_unread = evaluate(
+            &l,
+            &Inputs {
+                runs: &[],
+                configured: &[],
+                findings: &[],
+                agent_findings_read: false,
+                sessions: Ok(&s),
+                settings: &cfg,
+                commit_times: &|| None,
+            },
+            utc_date,
+        );
+        assert_eq!(e_unread.verdict, Verdict::Unmeasurable);
+
+        let mut typo_tool = lesson("claimcheck:never-fired", "2026-11-07T09:00:00Z");
+        typo_tool.meta.bound = Some(Bound {
+            max_rate: Some(0.1),
+            ..Bound::default()
+        });
+        let e_typo = run_eval(&typo_tool, &s, &[], &cfg);
+        assert_eq!(e_typo.verdict, Verdict::Unmeasurable);
+
         // Declaring a bound on a check-run metric reports a clear unmeasurable error.
         let mut check_lesson = lesson("claimcheck:source-text-missing", "2026-11-03");
         check_lesson.meta.bound = Some(Bound {
@@ -4150,6 +4225,7 @@ mod tests {
                 runs: &runs,
                 configured: &["claims"],
                 findings: &[],
+                agent_findings_read: false,
                 sessions: Err("none"),
                 settings: &cfg,
                 commit_times: &|| None,
