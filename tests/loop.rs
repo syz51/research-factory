@@ -838,3 +838,225 @@ fn only_the_home_checkout_runs_the_loop_not_a_clone_or_copy() {
         stderr(&out)
     );
 }
+
+#[test]
+fn midday_rfc3339_adoption_and_day1_post_adoption_bounds_work_end_to_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    write(
+        d,
+        "research.toml",
+        r#"[project]
+name = "day1"
+timezone = "UTC"
+
+[lab]
+agent_findings = "agent/findings.jsonl"
+
+[lab.evaluate]
+min_sessions = 4
+
+[lab.loop]
+notify = ["sh", "notify.sh"]
+"#,
+    );
+    write(
+        d,
+        "notify.sh",
+        "#!/bin/sh\nbody=$(cat)\nprintf '%s\\n' \"$body\" >> sent.jsonl\necho task-1\n",
+    );
+
+    // 1. CLI --adopted accepts RFC 3339 on add and set, and rejects invalid inputs.
+    let bad_status = lab(
+        d,
+        &[
+            "lesson",
+            "add",
+            "--id",
+            "obs",
+            "--title",
+            "Observed",
+            "--kind",
+            "bad",
+            "--rule",
+            "Rule.",
+            "--adopted",
+            "2026-01-10T12:00:00Z",
+        ],
+    );
+    assert_eq!(bad_status.status.code(), Some(2));
+    assert!(stderr(&bad_status).contains("--adopted can only be used with --status adopted"));
+
+    let bad_ts = lab(
+        d,
+        &[
+            "lesson",
+            "add",
+            "--id",
+            "midday",
+            "--title",
+            "Mid-day rule",
+            "--kind",
+            "bad",
+            "--status",
+            "adopted",
+            "--rule",
+            "Avoid rereads.",
+            "--metric",
+            "agentprof:file-reread",
+            "--adopted",
+            "2026-01-10T12:00:00",
+        ],
+    );
+    assert_eq!(bad_ts.status.code(), Some(2));
+    assert!(stderr(&bad_ts).contains("must be YYYY-MM-DD or an RFC 3339 timestamp"));
+
+    let ok_add = lab(
+        d,
+        &[
+            "lesson",
+            "add",
+            "--id",
+            "midday",
+            "--title",
+            "Mid-day rule",
+            "--kind",
+            "bad",
+            "--status",
+            "adopted",
+            "--rule",
+            "Avoid rereads.",
+            "--metric",
+            "agentprof:file-reread",
+            "--adopted",
+            "2026-01-10T12:00:00Z",
+        ],
+    );
+    assert_eq!(ok_add.status.code(), Some(0), "{}", stderr(&ok_add));
+
+    // Also test `lab lesson set <id> adopted --adopted <RFC3339>`.
+    let add_obs = lab(
+        d,
+        &[
+            "lesson",
+            "add",
+            "--id",
+            "promoted",
+            "--title",
+            "Promoted",
+            "--kind",
+            "bad",
+            "--rule",
+            "Keep clean.",
+        ],
+    );
+    assert_eq!(add_obs.status.code(), Some(0), "{}", stderr(&add_obs));
+    let set_ts = lab(
+        d,
+        &[
+            "lesson",
+            "set",
+            "promoted",
+            "adopted",
+            "--adopted",
+            "2026-01-10T15:00:00+09:00",
+            "--note",
+            "adopted mid-day",
+        ],
+    );
+    assert_eq!(set_ts.status.code(), Some(0), "{}", stderr(&set_ts));
+    let promoted_text = std::fs::read_to_string(d.join("lessons/promoted.md")).unwrap();
+    assert!(
+        promoted_text.contains("adopted: 2026-01-10T15:00:00+09:00"),
+        "{promoted_text}"
+    );
+    // Remove `promoted` (no metric) before evaluating the loop signals.
+    std::fs::remove_file(d.join("lessons/promoted.md")).unwrap();
+
+    // 2. Two Day-1 founding lessons adopted BEFORE any session exists, with SLA bounds.
+    write(
+        d,
+        "lessons/sla-ok.md",
+        "---\nid: sla-ok\ntitle: Keep rereads bounded\nkind: bad\nstatus: adopted\n\
+         scope: workflow\nrule: Read by section.\nmetric:\n  tool: agentprof\n  \
+         rule: session.rereads\nbound:\n  max_median: 2\ncreated: 2026-01-10\n\
+         updated: 2026-01-10\nadopted: 2026-01-10T07:00:00Z\n---\n\nBody.\n",
+    );
+    write(
+        d,
+        "lessons/sla-breach.md",
+        "---\nid: sla-breach\ntitle: Keep retries bounded\nkind: bad\nstatus: adopted\n\
+         scope: workflow\nrule: Check inputs before retrying.\nmetric:\n  tool: agentprof\n  \
+         rule: session.retries\nbound:\n  max_mean: 1\ncreated: 2026-01-10\n\
+         updated: 2026-01-10\nadopted: 2026-01-10T07:00:00Z\n---\n\nBody.\n",
+    );
+
+    // 4 morning sessions (08:00..11:00Z) all flagged for file-reread, and 4 afternoon
+    // sessions (13:00..16:00Z) all clean. All 8 sessions are after 07:00Z (Day-1 lessons):
+    // rereads stay at 1 (<= 2), retries average 3 (> 1).
+    let mut sessions = String::new();
+    let mut findings = String::new();
+    for i in 0..4 {
+        sessions.push_str(&format!(
+            "{{\"schema\":\"rf.session/1\",\"source\":\"claude\",\"id\":\"m{i}\",\"role\":\"main\",\
+             \"start\":\"2026-01-10T{:02}:00:00Z\",\"rereads\":1,\"retries\":3}}\n",
+            8 + i
+        ));
+        findings.push_str(&format!(
+            "{{\"schema\":\"rf.finding/1\",\"tool\":\"agentprof\",\"rule\":\"file-reread\",\
+             \"severity\":\"warn\",\"subject\":\"claude:m{i}\",\"message\":\"reread\"}}\n"
+        ));
+    }
+    for i in 0..4 {
+        sessions.push_str(&format!(
+            "{{\"schema\":\"rf.session/1\",\"source\":\"claude\",\"id\":\"a{i}\",\"role\":\"main\",\
+             \"start\":\"2026-01-10T{:02}:00:00Z\",\"rereads\":1,\"retries\":3}}\n",
+            13 + i
+        ));
+    }
+    write(d, "agent/sessions.jsonl", &sessions);
+    write(d, "agent/findings.jsonl", &findings);
+
+    let eval_out = lab(d, &["evaluate", "--format", "jsonl"]);
+    assert_eq!(eval_out.status.code(), Some(0), "{}", stderr(&eval_out));
+    let evals: Vec<serde_json::Value> = stdout(&eval_out)
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let by_id = |id: &str| evals.iter().find(|v| v["lesson"] == id).unwrap();
+    assert_eq!(by_id("midday")["verdict"], "improved");
+    assert_eq!(by_id("midday")["before"]["n"], 4);
+    assert_eq!(by_id("midday")["after"]["n"], 4);
+    assert_eq!(by_id("sla-ok")["method"], "post-adoption-bound");
+    assert_eq!(by_id("sla-ok")["verdict"], "inconclusive");
+    assert_eq!(by_id("sla-breach")["method"], "post-adoption-bound");
+    assert_eq!(by_id("sla-breach")["verdict"], "worse");
+
+    // 3. `lab loop` signals only `midday` (verifiable) and `sla-breach` (worse);
+    // `sla-ok` stays quiet (no false `lesson-unmeasurable`).
+    let loop_out = lab(d, &["loop"]);
+    assert_eq!(loop_out.status.code(), Some(0), "{}", stderr(&loop_out));
+    assert!(
+        stdout(&loop_out).contains("1 within-bound"),
+        "{}",
+        stdout(&loop_out)
+    );
+    let ids: Vec<String> = sent(d)
+        .into_iter()
+        .map(|v| v["id"].as_str().unwrap().into())
+        .collect();
+    assert_eq!(ids, ["lesson-verifiable:midday", "lesson-worse:sla-breach"]);
+
+    // 4. `lab brief` reflects the bound statuses clearly.
+    let brief_out = lab(d, &["brief"]);
+    assert_eq!(brief_out.status.code(), Some(0), "{}", stderr(&brief_out));
+    let brief_text = stdout(&brief_out);
+    assert!(
+        brief_text.contains("`sla-ok`: within bound"),
+        "{brief_text}"
+    );
+    assert!(
+        brief_text.contains("`sla-breach`: worse (bound breached) → revise or retire"),
+        "{brief_text}"
+    );
+}

@@ -8,7 +8,7 @@ use crate::check::{CheckOutcome, Run};
 use crate::evaluate::{Evaluation, Introduced, Method, Verdict, p_label};
 use crate::finding::Severity;
 use crate::lesson_loop::{Record, SendStatus, UNREADABLE_RECORD};
-use crate::lessons::{Kind, Lesson, Status};
+use crate::lessons::{AdoptedAt, Kind, Lesson, Status};
 
 /// Adopted lessons older than this without a `verified` decision are listed
 /// for evaluation.
@@ -22,6 +22,7 @@ pub const EVALUATE_AFTER_DAYS: i32 = 14;
 pub fn render(
     project: &str,
     today: &str,
+    tz: &jiff::tz::TimeZone,
     lessons: &[Lesson],
     runs: &[Run],
     checks: &[String],
@@ -152,7 +153,8 @@ pub fn render(
             l.meta
                 .adopted
                 .as_deref()
-                .and_then(|a| a.parse::<jiff::civil::Date>().ok())
+                .and_then(AdoptedAt::parse)
+                .map(|a| a.date_in(tz))
                 .zip(today.parse::<jiff::civil::Date>().ok())
                 .is_some_and(|(a, t)| (t - a).get_days() >= EVALUATE_AFTER_DAYS)
         })
@@ -260,13 +262,18 @@ fn verdict_text(e: &Evaluation, status: Status) -> String {
     match e.verdict {
         Verdict::Collecting => {
             let mut s = format!("collecting {}/{}", e.after.n, e.min_sessions);
-            if e.before.n < e.min_sessions {
+            if e.method == Some(Method::PostAdoptionBound) {
+                s.push_str(" after (bound)");
+            } else if e.before.n < e.min_sessions {
                 let _ = write!(s, " after, {}/{} before", e.before.n, e.min_sessions);
             }
             if let Some(m) = e.sessions_needed {
                 let _ = write!(s, ", about {m} more {unit}s");
             }
             s
+        }
+        Verdict::Inconclusive if e.method == Some(Method::PostAdoptionBound) => {
+            "within bound".into()
         }
         Verdict::Inconclusive => match e.sessions_needed {
             Some(m) => format!("inconclusive, about {m} more {unit}s"),
@@ -276,6 +283,9 @@ fn verdict_text(e: &Evaluation, status: Status) -> String {
             format!("improved{} → verify", p(e.p_lower))
         }
         Verdict::Improved => format!("improved{}", p(e.p_lower)),
+        Verdict::Worse if e.method == Some(Method::PostAdoptionBound) => {
+            "worse (bound breached) → revise or retire".into()
+        }
         Verdict::Worse => format!("worse{} → revise or retire", p(e.p_upper)),
         Verdict::Unmeasurable => format!(
             "unmeasurable: {}",
@@ -580,6 +590,7 @@ mod tests {
                 tags: tags.iter().map(|t| t.to_string()).collect(),
                 rule: format!("rule {id}"),
                 metric: None,
+                bound: None,
                 created: "2026-10-01".into(),
                 updated: "2026-10-01".into(),
                 adopted: adopted.map(Into::into),
@@ -609,7 +620,8 @@ mod tests {
             ),
             lesson("c", Kind::Bad, Status::Observed, None, &["lit"]),
         ];
-        let text = render("demo", "2026-11-07", &lessons, &[], &[], &[], 2, None);
+        let utc = jiff::tz::TimeZone::UTC;
+        let text = render("demo", "2026-11-07", &utc, &lessons, &[], &[], &[], 2, None);
         let failures = text
             .find("Learned from failures:\n\n- rule b (`b`)")
             .unwrap();
@@ -631,6 +643,7 @@ mod tests {
         let lit = render(
             "demo",
             "2026-11-07",
+            &utc,
             &lessons,
             &[],
             &[],
@@ -697,7 +710,18 @@ mod tests {
             // `lab check --only claims` found nothing.
             run("2026-11-07T00:00:00Z", &[("claims", "ok")], &[]),
         ];
-        let text = render("demo", "2026-11-07", &[], &runs, &checks, &[], 0, None);
+        let utc = jiff::tz::TimeZone::UTC;
+        let text = render(
+            "demo",
+            "2026-11-07",
+            &utc,
+            &[],
+            &runs,
+            &checks,
+            &[],
+            0,
+            None,
+        );
         assert!(
             text.contains("2026-11-06T00:00:00Z to 2026-11-07T00:00:00Z (each check's latest run): 1 errors, 0 warnings, 0 info across 2 checks."),
             "{text}"
@@ -709,7 +733,7 @@ mod tests {
             text.contains("such as after a merge, run `lab check --new-only` again"),
             "{text}"
         );
-        let none = render("demo", "2026-11-07", &[], &runs, &[], &[], 0, None);
+        let none = render("demo", "2026-11-07", &utc, &[], &runs, &[], &[], 0, None);
         assert!(!none.contains("Commit each run"), "{none}");
     }
 
@@ -722,9 +746,11 @@ mod tests {
             Some("2026-11-06"),
             &["lit"],
         )];
+        let utc = jiff::tz::TimeZone::UTC;
         let exp = render(
             "demo",
             "2026-11-07",
+            &utc,
             &lessons,
             &[],
             &[],
@@ -738,7 +764,7 @@ mod tests {
             exp.contains("have no lesson across the project, whatever their tags"),
             "{exp}"
         );
-        let all = render("demo", "2026-11-07", &lessons, &[], &[], &[], 3, None);
+        let all = render("demo", "2026-11-07", &utc, &lessons, &[], &[], &[], 3, None);
         assert!(all.contains("- 3 recurring finding rule(s) have no lesson (run `lab retro`)."));
     }
 
@@ -773,6 +799,7 @@ mod tests {
             baseline_days: 90,
             introduced: None,
             measure: None,
+            bound: None,
         }
     }
 
@@ -937,6 +964,7 @@ mod tests {
         let with = render(
             "demo",
             "2026-11-30",
+            &tz,
             &lessons,
             &[],
             &[],
@@ -947,7 +975,7 @@ mod tests {
         assert!(with.contains("## Last check") && with.contains("## Lesson measurements"));
         assert!(!with.contains("not yet verified"), "{with}");
         assert!(
-            render("demo", "2026-11-30", &lessons, &[], &[], &[], 0, None)
+            render("demo", "2026-11-30", &tz, &lessons, &[], &[], &[], 0, None)
                 .contains("not yet verified")
         );
     }
@@ -1037,5 +1065,90 @@ mod tests {
             "{text}"
         );
         assert!(!text.contains(".mcp.json"));
+    }
+
+    #[test]
+    fn brief_handles_rfc3339_adopted_and_post_adoption_bound_verdicts() {
+        let tokyo = jiff::tz::TimeZone::get("Asia/Tokyo").unwrap();
+        // 2026-10-23T17:00:00Z is 2026-10-24 in Asia/Tokyo -> 14 days before 2026-11-07.
+        let l = lesson(
+            "midday",
+            Kind::Bad,
+            Status::Adopted,
+            Some("2026-10-23T17:00:00Z"),
+            &[],
+        );
+        let due_tokyo = render(
+            "demo",
+            "2026-11-07",
+            &tokyo,
+            std::slice::from_ref(&l),
+            &[],
+            &[],
+            &[],
+            0,
+            None,
+        );
+        assert!(
+            due_tokyo.contains("not yet verified: midday"),
+            "{due_tokyo}"
+        );
+
+        // 2026-10-24T17:00:00Z is 2026-10-25 in Asia/Tokyo (13 days before 2026-11-07),
+        // but 2026-10-24 in UTC (14 days before 2026-11-07).
+        let border = lesson(
+            "border",
+            Kind::Bad,
+            Status::Adopted,
+            Some("2026-10-24T17:00:00Z"),
+            &[],
+        );
+        let not_due_tokyo = render(
+            "demo",
+            "2026-11-07",
+            &tokyo,
+            std::slice::from_ref(&border),
+            &[],
+            &[],
+            &[],
+            0,
+            None,
+        );
+        assert!(
+            !not_due_tokyo.contains("not yet verified"),
+            "{not_due_tokyo}"
+        );
+        let due_utc = render(
+            "demo",
+            "2026-11-07",
+            &jiff::tz::TimeZone::UTC,
+            &[border],
+            &[],
+            &[],
+            &[],
+            0,
+            None,
+        );
+        assert!(due_utc.contains("not yet verified: border"), "{due_utc}");
+
+        let mut collecting = evaluation("sla", Verdict::Collecting);
+        collecting.method = Some(Method::PostAdoptionBound);
+        collecting.before.n = 0;
+        collecting.after.n = 3;
+        assert_eq!(
+            verdict_text(&collecting, Status::Adopted),
+            "collecting 3/10 after (bound)"
+        );
+
+        let mut ok = collecting.clone();
+        ok.verdict = Verdict::Inconclusive;
+        assert_eq!(verdict_text(&ok, Status::Adopted), "within bound");
+
+        let mut worse = collecting;
+        worse.verdict = Verdict::Worse;
+        assert_eq!(
+            verdict_text(&worse, Status::Adopted),
+            "worse (bound breached) → revise or retire"
+        );
     }
 }

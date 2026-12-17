@@ -356,6 +356,7 @@ mod tests {
                 tags: vec![],
                 rule: "r".into(),
                 metric: Some("claimcheck:quote-not-found".parse().unwrap()),
+                bound: None,
                 created: "2026-11-01".into(),
                 updated: adopted.into(),
                 adopted: Some(adopted.into()),

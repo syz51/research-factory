@@ -74,6 +74,189 @@ impl std::str::FromStr for Metric {
     }
 }
 
+/// When a lesson was adopted: a calendar date (`YYYY-MM-DD`, project time zone)
+/// or an RFC 3339 instant (`jiff::Timestamp`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdoptedAt {
+    Date(jiff::civil::Date),
+    Timestamp(jiff::Timestamp),
+}
+
+impl AdoptedAt {
+    /// Parses either `YYYY-MM-DD` or an RFC 3339 timestamp (offset required).
+    pub fn parse(s: &str) -> Option<Self> {
+        if valid_date(s) {
+            return s.parse::<jiff::civil::Date>().ok().map(Self::Date);
+        }
+        if s.contains('[') {
+            return None;
+        }
+        s.parse::<jiff::Timestamp>().ok().map(Self::Timestamp)
+    }
+
+    /// The adoption calendar date in `tz`.
+    pub fn date_in(self, tz: &jiff::tz::TimeZone) -> jiff::civil::Date {
+        match self {
+            Self::Date(d) => d,
+            Self::Timestamp(t) => t.to_zoned(tz.clone()).date(),
+        }
+    }
+}
+
+/// Optional declarative post-adoption SLA bounds on an agent-session metric.
+///
+/// Evaluated over post-adoption session groups once at least `min_sessions`
+/// groups exist, without requiring a pre-adoption baseline.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Bound {
+    /// Upper bound on the post-adoption session median (`session.<field>` only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_median: Option<f64>,
+    /// Lower bound on the post-adoption session median (`session.<field>` only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_median: Option<f64>,
+    /// Upper bound on the post-adoption session mean (`session.<field>` only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_mean: Option<f64>,
+    /// Lower bound on the post-adoption session mean (`session.<field>` only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_mean: Option<f64>,
+    /// Upper bound on the post-adoption share of sessions with the finding (0..=1; finding rules only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_rate: Option<f64>,
+    /// Lower bound on the post-adoption share of sessions with the finding (0..=1; finding rules only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_rate: Option<f64>,
+}
+
+impl Bound {
+    /// Validates the bound values and their compatibility with `metric`.
+    pub fn validate(&self, metric: Option<&Metric>) -> Result<(), String> {
+        let Some(metric) = metric else {
+            return Err("`bound` needs `metric`".into());
+        };
+        let is_session_field = metric.rule.starts_with(crate::evaluate::SESSION_FIELD);
+        self.validate_for_kind(is_session_field)
+    }
+
+    /// Validates the bound values for either a numeric `session.<field>` metric
+    /// (`is_session_field = true`) or a finding-rule metric (`false`).
+    pub fn validate_for_kind(&self, is_session_field: bool) -> Result<(), String> {
+        let fields = [
+            ("max_median", self.max_median),
+            ("min_median", self.min_median),
+            ("max_mean", self.max_mean),
+            ("min_mean", self.min_mean),
+            ("max_rate", self.max_rate),
+            ("min_rate", self.min_rate),
+        ];
+        if fields.iter().all(|(_, v)| v.is_none()) {
+            return Err(
+                "`bound` must set at least one limit (`max_median`, `min_median`, `max_mean`, \
+                 `min_mean`, `max_rate`, `min_rate`)"
+                    .into(),
+            );
+        }
+        for (name, value) in fields {
+            if let Some(v) = value
+                && !v.is_finite()
+            {
+                return Err(format!("`bound.{name}` must be a finite number, got `{v}`"));
+            }
+        }
+        let has_numeric = self.max_median.is_some()
+            || self.min_median.is_some()
+            || self.max_mean.is_some()
+            || self.min_mean.is_some();
+        let has_rate = self.max_rate.is_some() || self.min_rate.is_some();
+        if is_session_field {
+            if has_rate {
+                return Err(
+                    "`bound.max_rate`/`min_rate` applies to finding rules, not `session.<field>` \
+                     metrics; use `max_median`/`min_median`/`max_mean`/`min_mean`"
+                        .into(),
+                );
+            }
+            if let (Some(lo), Some(hi)) = (self.min_median, self.max_median)
+                && lo > hi
+            {
+                return Err(format!(
+                    "`bound.min_median` ({lo}) must be at most `max_median` ({hi})"
+                ));
+            }
+            if let (Some(lo), Some(hi)) = (self.min_mean, self.max_mean)
+                && lo > hi
+            {
+                return Err(format!(
+                    "`bound.min_mean` ({lo}) must be at most `max_mean` ({hi})"
+                ));
+            }
+        } else {
+            if has_numeric {
+                return Err("`bound` on a finding rule only supports `max_rate`/`min_rate`".into());
+            }
+            for (name, value) in [("max_rate", self.max_rate), ("min_rate", self.min_rate)] {
+                if let Some(v) = value
+                    && !(0.0..=1.0).contains(&v)
+                {
+                    return Err(format!("`bound.{name}` must be between 0 and 1, got `{v}`"));
+                }
+            }
+            if let (Some(lo), Some(hi)) = (self.min_rate, self.max_rate)
+                && lo > hi
+            {
+                return Err(format!(
+                    "`bound.min_rate` ({lo}) must be at most `max_rate` ({hi})"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Human-readable summary of all declared limits, e.g. `median <= 2, mean <= 4.5`.
+    pub fn describe(&self) -> String {
+        let mut parts = Vec::new();
+        if let Some(v) = self.min_median {
+            parts.push(format!("median >= {}", fmt_num(v)));
+        }
+        if let Some(v) = self.max_median {
+            parts.push(format!("median <= {}", fmt_num(v)));
+        }
+        if let Some(v) = self.min_mean {
+            parts.push(format!("mean >= {}", fmt_num(v)));
+        }
+        if let Some(v) = self.max_mean {
+            parts.push(format!("mean <= {}", fmt_num(v)));
+        }
+        if let Some(v) = self.min_rate {
+            parts.push(format!("rate >= {}", fmt_pct(v)));
+        }
+        if let Some(v) = self.max_rate {
+            parts.push(format!("rate <= {}", fmt_pct(v)));
+        }
+        parts.join(", ")
+    }
+}
+
+fn fmt_num(v: f64) -> String {
+    if v.fract() == 0.0 && v.abs() < 1e15 {
+        format!("{v:.0}")
+    } else {
+        format!("{v}")
+    }
+}
+
+fn fmt_pct(v: f64) -> String {
+    let pct = v * 100.0;
+    let rounded = (pct * 10.0).round() / 10.0;
+    if (pct - rounded).abs() < 1e-9 {
+        format!("{pct:.1}%")
+    } else {
+        format!("{pct}%")
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Meta {
@@ -89,6 +272,9 @@ pub struct Meta {
     pub rule: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metric: Option<Metric>,
+    /// Optional post-adoption SLA bounds on an agent-session metric.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bound: Option<Bound>,
     pub created: String,
     pub updated: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -163,16 +349,24 @@ impl Lesson {
                 return Err(format!("{where_}: `{field}` must not be empty"));
             }
         }
-        for (field, value) in [
-            ("created", Some(&m.created)),
-            ("updated", Some(&m.updated)),
-            ("adopted", m.adopted.as_ref()),
-        ] {
-            if let Some(v) = value
-                && !valid_date(v)
-            {
-                return Err(format!("{where_}: `{field}` must be YYYY-MM-DD, got `{v}`"));
+        for (field, value) in [("created", &m.created), ("updated", &m.updated)] {
+            if !valid_date(value) {
+                return Err(format!(
+                    "{where_}: `{field}` must be YYYY-MM-DD, got `{value}`"
+                ));
             }
+        }
+        if let Some(v) = &m.adopted
+            && AdoptedAt::parse(v).is_none()
+        {
+            return Err(format!(
+                "{where_}: `adopted` must be YYYY-MM-DD or an RFC 3339 timestamp, got `{v}`"
+            ));
+        }
+        if let Some(bound) = &m.bound {
+            bound
+                .validate(m.metric.as_ref())
+                .map_err(|e| format!("{where_}: {e}"))?;
         }
         if let Some(r) = &m.reviewed
             && (!r.ends_with(".jsonl") || r.contains(['/', '\\']))
@@ -196,7 +390,15 @@ impl Lesson {
     }
 
     /// Changes the status, stamps the dates, and appends a History line.
-    pub fn transition(&mut self, to: Status, note: &str, date: &str) -> Result<(), String> {
+    /// When transitioning into `adopted` from a non-active status, `adopted`
+    /// overrides the default calendar `date` (accepting `YYYY-MM-DD` or RFC 3339).
+    pub fn transition(
+        &mut self,
+        to: Status,
+        note: &str,
+        date: &str,
+        adopted: Option<&str>,
+    ) -> Result<(), String> {
         if note.trim().is_empty() {
             return Err("a status change needs a note saying why".into());
         }
@@ -206,6 +408,11 @@ impl Lesson {
         }
         if to == Status::Verified && !from.active() {
             return Err("only an adopted lesson can be verified".into());
+        }
+        if adopted.is_some() && (to != Status::Adopted || from.active()) {
+            return Err(
+                "`adopted` can only be set when adopting a lesson from a non-active status".into(),
+            );
         }
         // Status moves forward. Two moves back are allowed: a retired lesson
         // reopens at any status, and a verified lesson returns to adopted when
@@ -229,7 +436,7 @@ impl Lesson {
         // is adopted again after being retired gets the new date. Moving back
         // from verified to adopted keeps it.
         if to == Status::Adopted && !from.active() {
-            self.meta.adopted = Some(date.into());
+            self.meta.adopted = Some(adopted.unwrap_or(date).into());
             self.meta.reviewed = None;
         }
         self.append_history(&format!(
@@ -381,6 +588,7 @@ mod tests {
             tags: vec!["literature".into()],
             rule: "Run `papers seen` before allocating a catalogue number.".into(),
             metric: Some("papers:registry-duplicate".parse().unwrap()),
+            bound: None,
             created: "2026-11-07".into(),
             updated: "2026-11-07".into(),
             adopted: None,
@@ -408,11 +616,11 @@ mod tests {
         assert_eq!(lesson.meta, meta("dedupe-first"));
         assert!(
             lesson
-                .transition(Status::Verified, "x", "2026-11-08")
+                .transition(Status::Verified, "x", "2026-11-08", None)
                 .is_err()
         );
         lesson
-            .transition(Status::Adopted, "agreed in review", "2026-11-08")
+            .transition(Status::Adopted, "agreed in review", "2026-11-08", None)
             .unwrap();
         assert_eq!(lesson.meta.adopted.as_deref(), Some("2026-11-08"));
         save(lesson).unwrap();
@@ -429,26 +637,35 @@ mod tests {
             meta: meta("x"),
             body: String::new(),
         };
-        l.transition(Status::Proposed, "a", "2026-11-01").unwrap();
+        l.transition(Status::Proposed, "a", "2026-11-01", None)
+            .unwrap();
         let err = l
-            .transition(Status::Observed, "b", "2026-11-02")
+            .transition(Status::Observed, "b", "2026-11-02", None)
             .unwrap_err();
         assert!(
             err.contains("cannot move back from proposed to observed"),
             "{err}"
         );
-        l.transition(Status::Adopted, "c", "2026-11-03").unwrap();
+        l.transition(Status::Adopted, "c", "2026-11-03", None)
+            .unwrap();
         for to in [Status::Observed, Status::Proposed] {
-            assert!(l.transition(to, "d", "2026-11-04").is_err());
+            assert!(l.transition(to, "d", "2026-11-04", None).is_err());
         }
-        l.transition(Status::Verified, "e", "2026-11-05").unwrap();
-        assert!(l.transition(Status::Proposed, "f", "2026-11-06").is_err());
+        l.transition(Status::Verified, "e", "2026-11-05", None)
+            .unwrap();
+        assert!(
+            l.transition(Status::Proposed, "f", "2026-11-06", None)
+                .is_err()
+        );
         // Later evidence no longer shows it helps: back to adopted, same date.
-        l.transition(Status::Adopted, "g", "2026-11-07").unwrap();
+        l.transition(Status::Adopted, "g", "2026-11-07", None)
+            .unwrap();
         assert_eq!(l.meta.adopted.as_deref(), Some("2026-11-03"));
         // Given up, then reopened at the start.
-        l.transition(Status::Retired, "h", "2026-11-08").unwrap();
-        l.transition(Status::Observed, "i", "2026-11-09").unwrap();
+        l.transition(Status::Retired, "h", "2026-11-08", None)
+            .unwrap();
+        l.transition(Status::Observed, "i", "2026-11-09", None)
+            .unwrap();
         assert_eq!(l.meta.status, Status::Observed);
     }
 
@@ -491,13 +708,13 @@ mod tests {
             l.meta.reviewed.as_deref(),
             Some("20261105T000000.000Z.jsonl")
         );
-        l.transition(Status::Retired, "superseded", "2026-11-07")
+        l.transition(Status::Retired, "superseded", "2026-11-07", None)
             .unwrap();
         assert!(
             l.review("20261107T000000.000Z.jsonl", "1", "x", "2026-11-07")
                 .is_err()
         );
-        l.transition(Status::Adopted, "again", "2026-11-08")
+        l.transition(Status::Adopted, "again", "2026-11-08", None)
             .unwrap();
         assert_eq!(l.meta.reviewed, None);
         let bad = text.replace(
@@ -517,13 +734,13 @@ mod tests {
         create(dir.path(), meta("again"), "").unwrap();
         let lesson = &mut load(dir.path()).unwrap()[0];
         lesson
-            .transition(Status::Adopted, "a", "2026-01-01")
+            .transition(Status::Adopted, "a", "2026-01-01", None)
             .unwrap();
         lesson
-            .transition(Status::Retired, "b", "2026-02-01")
+            .transition(Status::Retired, "b", "2026-02-01", None)
             .unwrap();
         lesson
-            .transition(Status::Adopted, "c", "2026-06-01")
+            .transition(Status::Adopted, "c", "2026-06-01", None)
             .unwrap();
         assert_eq!(lesson.meta.adopted.as_deref(), Some("2026-06-01"));
     }
@@ -555,5 +772,156 @@ mod tests {
         assert!(!valid_id("A-b") && !valid_id("a--b") && !valid_id("-a") && !valid_id(""));
         assert!("papers".parse::<Metric>().is_err());
         assert!("a:b".parse::<Metric>().is_ok());
+    }
+
+    #[test]
+    fn adopted_accepts_calendar_dates_and_rfc3339_timestamps() {
+        assert!(matches!(
+            AdoptedAt::parse("2026-11-07"),
+            Some(AdoptedAt::Date(_))
+        ));
+        let utc = AdoptedAt::parse("2026-11-07T14:30:00Z").unwrap();
+        let offset = AdoptedAt::parse("2026-11-07T23:30:00+09:00").unwrap();
+        assert_eq!(utc, offset);
+        assert!(matches!(
+            AdoptedAt::parse("2026-11-07T14:30:00.250Z"),
+            Some(AdoptedAt::Timestamp(_))
+        ));
+
+        let tokyo = jiff::tz::TimeZone::get("Asia/Tokyo").unwrap();
+        let late_utc = AdoptedAt::parse("2026-11-06T17:00:00Z").unwrap();
+        assert_eq!(late_utc.date_in(&tokyo).to_string(), "2026-11-07");
+        assert_eq!(
+            late_utc.date_in(&jiff::tz::TimeZone::UTC).to_string(),
+            "2026-11-06"
+        );
+
+        for bad in [
+            "2026-11-7",
+            "2026-11-07T14:30:00",
+            "2026-11-07T14:30:00+09:00[Asia/Tokyo]",
+            "not-a-date",
+        ] {
+            assert!(AdoptedAt::parse(bad).is_none(), "{bad} should fail");
+        }
+
+        // YAML frontmatter round-trips RFC 3339 `adopted`.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("midday.md");
+        let raw = "---\nid: midday\ntitle: Mid-day rule\nkind: bad\nstatus: adopted\n\
+                   scope: workflow\nrule: Do the thing.\ncreated: 2026-11-07\n\
+                   updated: 2026-11-07\nadopted: 2026-11-07T14:30:00+09:00\n---\n\nBody.\n";
+        let mut parsed = Lesson::parse(&path, raw).unwrap();
+        assert_eq!(
+            parsed.meta.adopted.as_deref(),
+            Some("2026-11-07T14:30:00+09:00")
+        );
+        let reparsed = Lesson::parse(&path, &parsed.render().unwrap()).unwrap();
+        assert_eq!(reparsed.meta, parsed.meta);
+
+        // Moving verified -> adopted keeps the RFC 3339 adoption timestamp, and
+        // rejects overriding it.
+        parsed
+            .transition(Status::Verified, "worked", "2026-11-15", None)
+            .unwrap();
+        assert!(
+            parsed
+                .transition(
+                    Status::Adopted,
+                    "recheck",
+                    "2026-11-16",
+                    Some("2026-11-16T00:00:00Z")
+                )
+                .is_err()
+        );
+        parsed
+            .transition(Status::Adopted, "recheck", "2026-11-16", None)
+            .unwrap();
+        assert_eq!(
+            parsed.meta.adopted.as_deref(),
+            Some("2026-11-07T14:30:00+09:00")
+        );
+
+        // `created` and `updated` stay YYYY-MM-DD.
+        let bad_created = raw.replace("created: 2026-11-07", "created: 2026-11-07T14:30:00Z");
+        assert!(
+            Lesson::parse(&path, &bad_created)
+                .unwrap_err()
+                .contains("`created` must be YYYY-MM-DD")
+        );
+    }
+
+    #[test]
+    fn bound_validation_and_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sla.md");
+        let numeric = "---\nid: sla\ntitle: Keep rereads low\nkind: bad\nstatus: adopted\n\
+                       scope: workflow\nrule: Read sections.\nmetric:\n  tool: agentprof\n  \
+                       rule: session.file_rereads\nbound:\n  min_median: 0\n  max_median: 2\n  \
+                       max_mean: 4.5\ncreated: 2026-11-07\nupdated: 2026-11-07\n\
+                       adopted: 2026-11-07T09:00:00Z\n---\n\nBody.\n";
+        let parsed = Lesson::parse(&path, numeric).unwrap();
+        let bound = parsed.meta.bound.as_ref().unwrap();
+        assert_eq!(bound.describe(), "median >= 0, median <= 2, mean <= 4.5");
+        let reparsed = Lesson::parse(&path, &parsed.render().unwrap()).unwrap();
+        assert_eq!(reparsed.meta, parsed.meta);
+
+        let rate = "---\nid: sla\ntitle: Keep rereads low\nkind: bad\nstatus: adopted\n\
+                    scope: workflow\nrule: Read sections.\nmetric:\n  tool: agentprof\n  \
+                    rule: file-reread\nbound:\n  max_rate: 0.1\ncreated: 2026-11-07\n\
+                    updated: 2026-11-07\nadopted: 2026-11-07\n---\n\nBody.\n";
+        let parsed_rate = Lesson::parse(&path, rate).unwrap();
+        assert_eq!(
+            parsed_rate.meta.bound.as_ref().unwrap().describe(),
+            "rate <= 10.0%"
+        );
+
+        let cases = [
+            (
+                numeric.replace(
+                    "bound:\n  min_median: 0\n  max_median: 2\n  max_mean: 4.5",
+                    "bound: {}",
+                ),
+                "at least one limit",
+            ),
+            (
+                numeric.replace(
+                    "metric:\n  tool: agentprof\n  rule: session.file_rereads\n",
+                    "",
+                ),
+                "`bound` needs `metric`",
+            ),
+            (
+                numeric.replace("max_mean: 4.5", "max_rate: 0.2"),
+                "applies to finding rules",
+            ),
+            (
+                rate.replace("max_rate: 0.1", "max_median: 2"),
+                "only supports `max_rate`/`min_rate`",
+            ),
+            (
+                rate.replace("max_rate: 0.1", "max_rate: 1.5"),
+                "between 0 and 1",
+            ),
+            (
+                numeric.replace(
+                    "min_median: 0\n  max_median: 2",
+                    "min_median: 5\n  max_median: 2",
+                ),
+                "must be at most",
+            ),
+            (
+                numeric.replace("max_mean: 4.5", "max_mean: .inf"),
+                "finite number",
+            ),
+            (
+                rate.replace("max_rate: 0.1", "min_rate: 0.3\n  max_rate: 0.1"),
+                "must be at most",
+            ),
+        ];
+        for (doc, want) in cases {
+            let err = Lesson::parse(&path, &doc).unwrap_err();
+            assert!(err.contains(want), "expected {want:?}, got: {err}");
+        }
     }
 }

@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use crate::check::{Item, Measure, Run};
 use crate::config::EvaluateConfig;
 use crate::finding::Finding;
-use crate::lessons::{Lesson, Metric, Status};
+use crate::lessons::{AdoptedAt, Bound, Lesson, Metric, Status};
 use crate::retro::{self, Session};
 use crate::stats;
 
@@ -99,6 +99,9 @@ pub enum Method {
     /// Whole session groups permuted between the sides (agent sessions
     /// with subagents).
     ClusterPermutation,
+    /// Post-adoption session groups checked against declarative SLA bounds,
+    /// without requiring a pre-adoption baseline.
+    PostAdoptionBound,
 }
 
 /// One side of the adoption date.
@@ -167,6 +170,9 @@ pub struct Evaluation {
     /// `citing-sentence`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub measure: Option<String>,
+    /// Agent-session post-adoption SLA bounds, when declared on the lesson.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bound: Option<Bound>,
 }
 
 /// Findings of the metric's rule in the latest complete check run beyond
@@ -279,6 +285,7 @@ impl Evaluation {
             baseline_days: settings.baseline_days,
             introduced: None,
             measure: None,
+            bound: lesson.meta.bound.clone(),
         }
     }
 
@@ -337,6 +344,7 @@ impl Evaluation {
         let (b, a) = (&self.before, &self.after);
         if self.unit.is_some() && (b.n > 0 || a.n > 0) {
             let unit = self.unit.map_or("", Unit::as_str);
+            let post_only = self.method == Some(Method::PostAdoptionBound) && b.n == 0;
             if self.unit == Some(Unit::Interval) {
                 let per = |s: &Side| num(s.rate.map(|r| r * 100.0));
                 let _ = write!(
@@ -351,27 +359,46 @@ impl Evaluation {
                     s.rate
                         .map_or_else(|| "-".into(), |r| format!("{:.1}%", r * 100.0))
                 };
-                let _ = write!(out, "{} → {} of sessions", pct(b), pct(a));
-            } else if self.method == Some(Method::VanElteren) {
-                let _ = write!(
-                    out,
-                    "median {} → {}, mean {} → {}",
-                    num(b.median),
-                    num(a.median),
-                    num(b.mean),
-                    num(a.mean)
-                );
+                if post_only {
+                    let _ = write!(out, "{} of sessions", pct(a));
+                } else {
+                    let _ = write!(out, "{} → {} of sessions", pct(b), pct(a));
+                }
+            } else if self.method == Some(Method::VanElteren)
+                || (self.method == Some(Method::PostAdoptionBound)
+                    && (b.median.is_some() || a.median.is_some()))
+            {
+                if post_only {
+                    let _ = write!(out, "median {}, mean {}", num(a.median), num(a.mean));
+                } else {
+                    let _ = write!(
+                        out,
+                        "median {} → {}, mean {} → {}",
+                        num(b.median),
+                        num(a.median),
+                        num(b.mean),
+                        num(a.mean)
+                    );
+                }
             } else {
                 let _ = write!(out, "{} → {} per {unit}", num(b.mean), num(a.mean));
             }
-            let _ = write!(out, " (n {} → {}", b.n, a.n);
+            if post_only {
+                let _ = write!(out, " (n {}", a.n);
+            } else {
+                let _ = write!(out, " (n {} → {}", b.n, a.n);
+            }
             if let (Some(fb), Some(ub), Some(fa), Some(ua)) =
                 (b.findings, b.new_units, a.findings, a.new_units)
             {
                 let _ = write!(out, " {unit}s: {fb} in {ub} → {fa} in {ua} new units");
             }
             if let (Some(sb), Some(sa)) = (b.sessions, a.sessions) {
-                let _ = write!(out, " {unit}s from {sb} → {sa} sessions");
+                if post_only {
+                    let _ = write!(out, " {unit}s from {sa} sessions");
+                } else {
+                    let _ = write!(out, " {unit}s from {sb} → {sa} sessions");
+                }
             }
             if self.excluded > 0 {
                 let _ = write!(out, "; {} in unmatched strata left out", self.excluded);
@@ -463,31 +490,117 @@ pub struct Inputs<'a> {
     /// Agent sessions, or why they could not be read.
     pub sessions: Result<&'a [Session], &'a str>,
     pub settings: &'a EvaluateConfig,
-    /// The distinct dates, in the project's time zone and ascending, of the
-    /// commits a replay can check, as it dates their runs; `None` when git
-    /// history cannot be read. Called only when a lesson needs them.
-    pub commit_dates: &'a dyn Fn() -> Option<&'a [jiff::civil::Date]>,
+    /// The distinct committer times, ascending, of the commits a replay can
+    /// check, as it dates their runs; `None` when git history cannot be read.
+    /// Called only when a lesson needs them.
+    pub commit_times: &'a dyn Fn() -> Option<&'a [jiff::Timestamp]>,
 }
 
-/// The adoption date and the start of the before-window.
+/// The adoption boundary (calendar date or RFC 3339 instant) and the start of
+/// the before-window.
 #[derive(Debug, Clone, Copy)]
-struct Window {
-    adopted: jiff::civil::Date,
-    /// `None` when `baseline_days` is 0: the window has no start.
-    start: Option<jiff::civil::Date>,
+enum Window {
+    Date {
+        adopted: jiff::civil::Date,
+        /// `None` when `baseline_days` is 0: the window has no start.
+        start: Option<jiff::civil::Date>,
+    },
+    Timestamp {
+        adopted: jiff::Timestamp,
+        /// `None` when `baseline_days` is 0: the window has no start.
+        start: Option<jiff::Timestamp>,
+    },
 }
 
 impl Window {
-    /// Where an observation dated `d` falls: `Some(false)` before adoption
-    /// and inside the before-window, `Some(true)` on or after the adoption
-    /// date.
-    fn side(self, d: jiff::civil::Date) -> Option<bool> {
-        if d >= self.adopted {
+    fn new(adopted: AdoptedAt, baseline_days: u32) -> Self {
+        match adopted {
+            AdoptedAt::Date(adopted) => {
+                let start = (baseline_days > 0)
+                    .then(|| {
+                        adopted
+                            .checked_sub(jiff::Span::new().days(i64::from(baseline_days)))
+                            .ok()
+                    })
+                    .flatten();
+                Self::Date { adopted, start }
+            }
+            AdoptedAt::Timestamp(adopted) => {
+                let start = (baseline_days > 0)
+                    .then(|| {
+                        adopted
+                            .checked_sub(jiff::SignedDuration::from_hours(
+                                i64::from(baseline_days) * 24,
+                            ))
+                            .ok()
+                    })
+                    .flatten();
+                Self::Timestamp { adopted, start }
+            }
+        }
+    }
+
+    /// Where an observation stamped `at` falls: `Some(false)` before adoption
+    /// and inside the before-window, `Some(true)` on or after adoption.
+    fn side_at(
+        self,
+        at: &str,
+        date_of: &impl Fn(&str) -> Option<jiff::civil::Date>,
+    ) -> Option<bool> {
+        match self {
+            Self::Date { adopted, start } => {
+                let d = date_of(at)?;
+                if d >= adopted {
+                    Some(true)
+                } else if start.is_none_or(|w| d >= w) {
+                    Some(false)
+                } else {
+                    None
+                }
+            }
+            Self::Timestamp { adopted, start } => {
+                let t = at.parse::<jiff::Timestamp>().ok()?;
+                self.side_timestamp(t, adopted, start)
+            }
+        }
+    }
+
+    fn side_timestamp(
+        self,
+        t: jiff::Timestamp,
+        adopted: jiff::Timestamp,
+        start: Option<jiff::Timestamp>,
+    ) -> Option<bool> {
+        if t >= adopted {
             Some(true)
-        } else if self.start.is_none_or(|w| d >= w) {
+        } else if start.is_none_or(|w| t >= w) {
             Some(false)
         } else {
             None
+        }
+    }
+
+    /// Where a commit at `t` falls relative to this window.
+    fn side_commit(
+        self,
+        t: jiff::Timestamp,
+        date_of: &impl Fn(&str) -> Option<jiff::civil::Date>,
+    ) -> Option<bool> {
+        match self {
+            Self::Date { .. } => self.side_at(&t.to_string(), date_of),
+            Self::Timestamp { adopted, start } => self.side_timestamp(t, adopted, start),
+        }
+    }
+
+    /// Whether a commit at `t` predates adoption (regardless of `baseline_days`).
+    fn predates_commit(
+        self,
+        t: jiff::Timestamp,
+        date_of: &impl Fn(&str) -> Option<jiff::civil::Date>,
+    ) -> bool {
+        match self {
+            Self::Date { adopted, .. } => date_of(&t.to_string()).is_some_and(|d| d < adopted),
+            Self::Timestamp { adopted, .. } => t < adopted,
         }
     }
 }
@@ -503,27 +616,24 @@ pub fn evaluate(
     let Some(metric) = lesson.meta.metric.as_ref() else {
         return e.unmeasurable("no metric");
     };
-    let Some(adopted) = lesson
-        .meta
-        .adopted
-        .as_deref()
-        .and_then(|a| a.parse::<jiff::civil::Date>().ok())
-    else {
+    let Some(adopted_raw) = lesson.meta.adopted.as_deref() else {
         return e.unmeasurable("no adoption date");
     };
-    let days = inputs.settings.baseline_days;
-    let start = (days > 0)
-        .then(|| {
-            adopted
-                .checked_sub(jiff::Span::new().days(i64::from(days)))
-                .ok()
-        })
-        .flatten();
-    let window = Window { adopted, start };
-    let place = |at: &str| date_of(at).and_then(|d| window.side(d));
+    let Some(adopted) = AdoptedAt::parse(adopted_raw) else {
+        return e.unmeasurable("no adoption date");
+    };
+    let window = Window::new(adopted, inputs.settings.baseline_days);
+    let place = |at: &str| window.side_at(at, &date_of);
 
     if let Some(path) = metric.rule.strip_prefix(SESSION_FIELD) {
-        return sessions(e, metric, Some(path), inputs, place);
+        return sessions(
+            e,
+            metric,
+            Some(path),
+            lesson.meta.bound.as_ref(),
+            inputs,
+            place,
+        );
     }
     let required: BTreeSet<&str> = inputs
         .runs
@@ -533,11 +643,27 @@ pub fn evaluate(
         .map(|i| i.check.as_str())
         .collect();
     if !required.is_empty() {
+        if lesson.meta.bound.is_some() {
+            return e.unmeasurable(
+                "post-adoption bounds apply only to agent-session metrics, not check-run metrics",
+            );
+        }
         let reviewed = lesson.meta.reviewed.as_deref();
-        return check_runs(e, metric, &required, inputs, reviewed, window, &date_of);
+        return check_runs(
+            e,
+            metric,
+            &required,
+            inputs,
+            reviewed,
+            window,
+            adopted_raw,
+            &date_of,
+        );
     }
-    if inputs.findings.iter().any(|f| f.tool == metric.tool) {
-        return sessions(e, metric, None, inputs, place);
+    if inputs.findings.iter().any(|f| f.tool == metric.tool)
+        || (lesson.meta.bound.is_some() && inputs.sessions.is_ok())
+    {
+        return sessions(e, metric, None, lesson.meta.bound.as_ref(), inputs, place);
     }
     e.unmeasurable(format!(
         "no configured check or agent session has reported a `{}` finding",
@@ -568,6 +694,7 @@ pub fn evaluate(
 /// described: the means per run before and after adoption are kept as
 /// context, since they move with checker scope and backlog work, and the
 /// verdict stays `collecting` with `Method::Descriptive`.
+#[allow(clippy::too_many_arguments)]
 fn check_runs(
     mut e: Evaluation,
     metric: &Metric,
@@ -575,9 +702,10 @@ fn check_runs(
     inputs: &Inputs,
     reviewed: Option<&str>,
     window: Window,
+    adopted_label: &str,
     date_of: impl Fn(&str) -> Option<jiff::civil::Date>,
 ) -> Evaluation {
-    let place = |at: &str| date_of(at).and_then(|d| window.side(d));
+    let place = |at: &str| window.side_at(at, &date_of);
     e.unit = Some(Unit::Run);
     e.method = Some(Method::Descriptive);
     let (mut before, mut after) = (Vec::new(), Vec::new());
@@ -814,9 +942,11 @@ fn check_runs(
         // dates a run by its commit, so a replay can end one only at a
         // commit in the window, or start one before a stored run there.
         // Without git history, the advice stays.
-        let dates = (inputs.commit_dates)();
-        let replayable = dates.is_none_or(|dates| {
-            dates.iter().any(|&d| window.side(d) == Some(false))
+        let times = (inputs.commit_times)();
+        let replayable = times.is_none_or(|times| {
+            times
+                .iter()
+                .any(|&t| window.side_commit(t, &date_of) == Some(false))
                 || points
                     .iter()
                     .any(|(run, _)| place(&run.header.at) == Some(false))
@@ -824,14 +954,16 @@ fn check_runs(
         let advice = if replayable {
             " (`lab check --at` can replay commits before adoption)".to_string()
         } else {
-            let adopted = window.adopted;
             let span = match inputs.settings.baseline_days {
-                0 => format!("any time before {adopted}"),
-                1 => format!("the day before {adopted}"),
-                days => format!("the {days} days before {adopted}"),
+                0 => format!("any time before {adopted_label}"),
+                1 => format!("the day before {adopted_label}"),
+                days => format!("the {days} days before {adopted_label}"),
             };
-            let earlier = if dates.is_some_and(|dates| dates.first().is_some_and(|&d| d < adopted))
-            {
+            let earlier = if times.is_some_and(|times| {
+                times
+                    .first()
+                    .is_some_and(|&t| window.predates_commit(t, &date_of))
+            }) {
                 "; earlier commits exist, which a larger `baseline_days` would include"
             } else {
                 ""
@@ -1276,6 +1408,68 @@ const ROUNDS: u32 = 20_000;
 /// Fixed so that `lab evaluate` gives the same p-values on the same data.
 const SEED: u64 = 0x5EED_1E55_0000_0001;
 
+fn earlier_time(a: &str, b: &str) -> bool {
+    match (a.parse::<jiff::Timestamp>(), b.parse::<jiff::Timestamp>()) {
+        (Ok(ta), Ok(tb)) => ta < tb,
+        _ => a < b,
+    }
+}
+
+fn format_bound_breach(label: &str, op: &str, observed: f64, limit: f64) -> String {
+    let obs_s = num(Some(observed));
+    let lim_s = num(Some(limit));
+    if obs_s == lim_s {
+        format!("{label} {observed} {op} {limit}")
+    } else {
+        format!("{label} {obs_s} {op} {lim_s}")
+    }
+}
+
+fn format_rate_breach(op: &str, observed: f64, limit: f64) -> String {
+    let obs_s = format!("{:.1}%", observed * 100.0);
+    let lim_s = format!("{:.1}%", limit * 100.0);
+    if obs_s == lim_s {
+        format!("rate {}% {op} {}%", observed * 100.0, limit * 100.0)
+    } else {
+        format!("rate {obs_s} {op} {lim_s}")
+    }
+}
+
+fn check_bound(bound: &Bound, after: &Side) -> Vec<String> {
+    let mut breaches = Vec::new();
+    if let (Some(v), Some(lo)) = (after.median, bound.min_median)
+        && v < lo
+    {
+        breaches.push(format_bound_breach("median", "<", v, lo));
+    }
+    if let (Some(v), Some(hi)) = (after.median, bound.max_median)
+        && v > hi
+    {
+        breaches.push(format_bound_breach("median", ">", v, hi));
+    }
+    if let (Some(v), Some(lo)) = (after.mean, bound.min_mean)
+        && v < lo
+    {
+        breaches.push(format_bound_breach("mean", "<", v, lo));
+    }
+    if let (Some(v), Some(hi)) = (after.mean, bound.max_mean)
+        && v > hi
+    {
+        breaches.push(format_bound_breach("mean", ">", v, hi));
+    }
+    if let (Some(v), Some(lo)) = (after.rate, bound.min_rate)
+        && v < lo
+    {
+        breaches.push(format_rate_breach("<", v, lo));
+    }
+    if let (Some(v), Some(hi)) = (after.rate, bound.max_rate)
+        && v > hi
+    {
+        breaches.push(format_rate_breach(">", v, hi));
+    }
+    breaches
+}
+
 /// Per-session evaluation in session groups: a finding rule as a 0/1
 /// indicator per session (`field` is `None`), or a numeric field of the
 /// session record.
@@ -1283,16 +1477,25 @@ const SEED: u64 = 0x5EED_1E55_0000_0001;
 /// The subagents below one root session share its task, so they form one
 /// group, on the side of adoption where the root started; any other session
 /// is a group of its own. Groups are the units counted against
-/// `min_sessions`. When every comparable group is a single session the exact
-/// tests apply; otherwise the cluster permutation test moves whole groups.
+/// `min_sessions`. When `bound` is set, post-adoption groups are checked
+/// against the declared SLA bounds without requiring a pre-adoption baseline.
+/// Otherwise, when every comparable group is a single session the exact tests
+/// apply; with multi-session groups, the cluster permutation test moves whole
+/// groups.
 fn sessions(
     mut e: Evaluation,
     metric: &Metric,
     field: Option<&str>,
+    bound: Option<&Bound>,
     inputs: &Inputs,
     place: impl Fn(&str) -> Option<bool>,
 ) -> Evaluation {
     e.unit = Some(Unit::SessionGroup);
+    if let Some(bound) = bound
+        && let Err(why) = bound.validate_for_kind(field.is_some())
+    {
+        return e.unmeasurable(why);
+    }
     let sessions = match inputs.sessions {
         Ok(s) => s,
         Err(why) => return e.unmeasurable(format!("sessions file unreadable: {why}")),
@@ -1313,7 +1516,7 @@ fn sessions(
             let key = (s.source.as_str(), r);
             let known = by_id.get(&key).and_then(|r| r.start.as_deref());
             let entry = tree_start.entry(key).or_insert(known.unwrap_or(start));
-            if known.is_none() && start < *entry {
+            if known.is_none() && earlier_time(start, entry) {
                 *entry = start;
             }
         }
@@ -1321,6 +1524,7 @@ fn sessions(
     // (source, role) → group → (side, its sessions' values)
     let mut strata: BTreeMap<(&str, &str), Groups> = BTreeMap::new();
     let mut dated = 0;
+    let mut dated_after = 0;
     for s in sessions {
         let (group, start) = match root(s) {
             Some(r) => (
@@ -1333,6 +1537,9 @@ fn sessions(
             continue;
         };
         dated += 1;
+        if after {
+            dated_after += 1;
+        }
         let value = match field {
             None => f64::from(u8::from(flagged.contains(s.subject().as_str()))),
             Some(path) => match s.field(path) {
@@ -1349,14 +1556,80 @@ fn sessions(
             .push(value);
     }
     let count = |groups: &Groups, after: bool| groups.values().filter(|(a, _)| *a == after).count();
+    let groups_in = |after: bool| -> usize { strata.values().map(|g| count(g, after)).sum() };
+    let (groups_before, groups_after) = (groups_in(false), groups_in(true));
+    let min = inputs.settings.min_sessions;
+
+    if let Some(bound) = bound {
+        e.method = Some(Method::PostAdoptionBound);
+        e.excluded = 0;
+        e.strata = strata
+            .iter()
+            .map(|((source, role), g)| Stratum {
+                source: (*source).into(),
+                role: (*role).into(),
+                before: count(g, false),
+                after: count(g, true),
+            })
+            .collect();
+        let all_values = |after: bool| -> Vec<f64> {
+            strata
+                .values()
+                .flat_map(|g| g.values())
+                .filter(|(a, _)| *a == after)
+                .flat_map(|(_, v)| v.iter().copied())
+                .collect()
+        };
+        let (before_vals, after_vals) = (all_values(false), all_values(true));
+        let side = |v: &[f64], n: usize| -> Side {
+            let s = match field {
+                None => indicator_side(v),
+                Some(_) => describe(v),
+            };
+            Side {
+                n,
+                sessions: Some(v.len()),
+                ..s
+            }
+        };
+        e.before = side(&before_vals, groups_before);
+        e.after = side(&after_vals, groups_after);
+        if let Some(path) = field
+            && groups_after == 0
+            && dated_after > 0
+        {
+            return e.unmeasurable(format!(
+                "metric never observed in post-adoption sessions: no session has a numeric `{path}`"
+            ));
+        }
+        if groups_after < min {
+            e.verdict = Verdict::Collecting;
+            e.reason = Some(format!(
+                "{groups_after} of {min} session groups after adoption (bound: {})",
+                bound.describe()
+            ));
+            return e;
+        }
+        let breaches = check_bound(bound, &e.after);
+        if !breaches.is_empty() {
+            e.verdict = Verdict::Worse;
+            e.reason = Some(format!(
+                "post-adoption bound breached: {}",
+                breaches.join(", ")
+            ));
+        } else {
+            e.verdict = Verdict::Inconclusive;
+            e.reason = Some(format!("within post-adoption bound ({})", bound.describe()));
+        }
+        return e;
+    }
+
     let contributing: Vec<(&(&str, &str), &Groups)> = strata
         .iter()
         .filter(|(_, g)| count(g, false) > 0 && count(g, true) > 0)
         .collect();
     // Only strata with groups on both sides are compared; when none has,
     // the lesson is still collecting.
-    let groups_in = |after: bool| -> usize { strata.values().map(|g| count(g, after)).sum() };
-    let (groups_before, groups_after) = (groups_in(false), groups_in(true));
     e.excluded =
         groups_before + groups_after - contributing.iter().map(|(_, g)| g.len()).sum::<usize>();
     e.strata = contributing
@@ -1399,7 +1672,6 @@ fn sessions(
         (false, None) => Method::StratifiedHypergeometric,
         (false, Some(_)) => Method::VanElteren,
     });
-    let min = inputs.settings.min_sessions;
     let half = inputs.settings.alpha / 2.0;
     let any_value = strata
         .values()
@@ -1593,6 +1865,7 @@ mod tests {
                 tags: vec![],
                 rule: "r".into(),
                 metric: Some(metric.parse().unwrap()),
+                bound: None,
                 created: "2026-01-01".into(),
                 updated: adopted.into(),
                 adopted: Some(adopted.into()),
@@ -1652,7 +1925,7 @@ mod tests {
             findings,
             sessions: Ok(sessions),
             settings: cfg,
-            commit_dates: &|| None,
+            commit_times: &|| None,
         };
         evaluate(l, &inputs, utc_date)
     }
@@ -2067,7 +2340,7 @@ mod tests {
                 findings: &f,
                 sessions: Err("sessions.jsonl: not found"),
                 settings: &EvaluateConfig::default(),
-                commit_dates: &|| None,
+                commit_times: &|| None,
             },
             utc_date,
         );
@@ -2231,7 +2504,7 @@ mod tests {
                     findings: &[],
                     sessions: Err("none"),
                     settings: &cfg,
-                    commit_dates: &|| None,
+                    commit_times: &|| None,
                 },
                 utc_date,
             )
@@ -2311,7 +2584,7 @@ mod tests {
                 findings: &[],
                 sessions: Err("none"),
                 settings: &cfg,
-                commit_dates: &|| None,
+                commit_times: &|| None,
             },
             utc_date,
         )
@@ -2623,6 +2896,11 @@ mod tests {
             baseline_days,
             ..EvaluateConfig::default()
         };
+        let ts: Option<Vec<jiff::Timestamp>> = commits.map(|ds| {
+            ds.iter()
+                .map(|d| format!("{d}T00:00:00Z").parse().unwrap())
+                .collect()
+        });
         evaluate(
             &lesson(metric, "2026-11-03"),
             &Inputs {
@@ -2631,7 +2909,7 @@ mod tests {
                 findings: &[],
                 sessions: Err("none"),
                 settings: &cfg,
-                commit_dates: &move || commits,
+                commit_times: &|| ts.as_deref(),
             },
             utc_date,
         )
@@ -2981,7 +3259,7 @@ mod tests {
                 findings: &[],
                 sessions: Err("none"),
                 settings: &cfg,
-                commit_dates: &|| None,
+                commit_times: &|| None,
             },
             utc_date,
         );
@@ -3446,7 +3724,7 @@ mod tests {
                 findings: &[],
                 sessions: Err("none"),
                 settings: &cfg,
-                commit_dates: &|| None,
+                commit_times: &|| None,
             },
             utc_date,
         );
@@ -3457,6 +3735,436 @@ mod tests {
                 .is_some_and(|r| r.starts_with("the reviewed run `gone.jsonl` is not a stored")),
             "{:?}",
             e.reason
+        );
+    }
+
+    #[test]
+    fn rfc3339_adopted_separates_same_day_sessions_and_baseline_window() {
+        let cfg = EvaluateConfig {
+            min_sessions: 3,
+            baseline_days: 1,
+            ..EvaluateConfig::default()
+        };
+        let mut s = Vec::new();
+        let mut f = Vec::new();
+        // Outside 24h before-window relative to 2026-11-07T14:30:00Z.
+        s.push(session(
+            "claude",
+            "main",
+            "too-old",
+            "2026-11-06T14:29:59Z",
+            "",
+        ));
+        f.push(agent_finding("claude:too-old"));
+        // Inside 24h before-window on the prior day and earlier the same day
+        // (including non-Z offset 21:00+09:00 == 12:00Z).
+        for (id, at) in [
+            ("b0", "2026-11-06T14:30:00Z"),
+            ("b1", "2026-11-07T08:00:00Z"),
+            ("b2", "2026-11-07T21:00:00+09:00"),
+            ("b3", "2026-11-07T14:29:59Z"),
+        ] {
+            s.push(session("claude", "main", id, at, ""));
+            f.push(agent_finding(&format!("claude:{id}")));
+        }
+        // On or after adoption instant (exact boundary + afternoon + non-Z offset).
+        for (id, at) in [
+            ("a0", "2026-11-07T14:30:00Z"),
+            ("a1", "2026-11-07T15:00:00Z"),
+            ("a2", "2026-11-07T23:45:00+09:00"),
+            ("a3", "2026-11-07T20:00:00Z"),
+        ] {
+            s.push(session("claude", "main", id, at, ""));
+        }
+
+        // With RFC 3339 adoption, same-day morning sessions are cleanly in `before`.
+        let ts_lesson = lesson("agentprof:file-reread", "2026-11-07T14:30:00Z");
+        let e = run_eval(&ts_lesson, &s, &f, &cfg);
+        assert_eq!(e.before.n, 4);
+        assert_eq!(e.after.n, 4);
+        assert_eq!(e.before.positives, Some(4));
+        assert_eq!(e.after.positives, Some(0));
+        assert_eq!(e.verdict, Verdict::Improved);
+
+        // Equivalent offset on `adopted` yields the exact same split.
+        let offset_lesson = lesson("agentprof:file-reread", "2026-11-07T23:30:00+09:00");
+        let e_offset = run_eval(&offset_lesson, &s, &f, &cfg);
+        assert_eq!((e_offset.before.n, e_offset.after.n), (4, 4));
+        assert_eq!(e_offset.verdict, Verdict::Improved);
+
+        // Backwards compatibility: calendar date lumps all same-day sessions into `after`,
+        // leaving only the 2 sessions on 2026-11-06 before adoption (< min 3).
+        let date_lesson = lesson("agentprof:file-reread", "2026-11-07");
+        let e_date = run_eval(&date_lesson, &s, &f, &cfg);
+        assert_eq!(e_date.before.n, 2);
+        assert_eq!(e_date.after.n, 7);
+        assert_eq!(e_date.verdict, Verdict::Unmeasurable);
+    }
+
+    #[test]
+    fn rfc3339_adopted_places_subagent_tree_by_root_start_and_handles_check_runs() {
+        let cfg = EvaluateConfig {
+            min_sessions: 1,
+            baseline_days: 90,
+            ..EvaluateConfig::default()
+        };
+        let s = vec![
+            // Root starts before 14:30Z; subagent starts after 14:30Z -> tree is `before`.
+            session("claude", "main", "r-before", "2026-11-07T10:00:00Z", ""),
+            session(
+                "claude",
+                "subagent",
+                "sub-after",
+                "2026-11-07T16:00:00Z",
+                r#","parent_id":"r-before""#,
+            ),
+            // Root starts after 14:30Z -> tree is `after`.
+            session("claude", "main", "r-after", "2026-11-07T15:00:00Z", ""),
+            session(
+                "claude",
+                "subagent",
+                "sub2",
+                "2026-11-07T15:05:00Z",
+                r#","parent_id":"r-after""#,
+            ),
+        ];
+        let f = vec![agent_finding("claude:sub-after")];
+        let e = run_eval(
+            &lesson("agentprof:file-reread", "2026-11-07T14:30:00Z"),
+            &s,
+            &f,
+            &cfg,
+        );
+        // Both main and subagent strata have 1 before and 1 after.
+        assert_eq!((e.before.n, e.after.n), (2, 2));
+        assert_eq!(e.before.positives, Some(1));
+        assert_eq!(e.after.positives, Some(0));
+
+        // Same-day earlier commit before RFC 3339 adoption still gets replay advice.
+        let mut runs = three_and_three(1, 1).split_off(3);
+        runs[0].header.at = "2026-11-03T15:00:00Z".into();
+        let commits: Vec<jiff::Timestamp> = vec![
+            "2026-11-03T09:00:00Z".parse().unwrap(),
+            "2026-11-03T15:00:00Z".parse().unwrap(),
+        ];
+        let cfg_runs = EvaluateConfig {
+            min_sessions: 3,
+            baseline_days: 90,
+            ..EvaluateConfig::default()
+        };
+        let e_runs = evaluate(
+            &lesson("claimcheck:source-text-missing", "2026-11-03T14:00:00Z"),
+            &Inputs {
+                runs: &runs,
+                configured: &["claims"],
+                findings: &[],
+                sessions: Err("none"),
+                settings: &cfg_runs,
+                commit_times: &|| Some(&commits),
+            },
+            utc_date,
+        );
+        assert!(
+            e_runs
+                .reason
+                .as_deref()
+                .unwrap()
+                .contains("can replay commits before adoption"),
+            "{:?}",
+            e_runs.reason
+        );
+    }
+
+    #[test]
+    fn post_adoption_bound_evaluates_day1_session_field_without_baseline() {
+        let cfg = EvaluateConfig {
+            min_sessions: 3,
+            ..EvaluateConfig::default()
+        };
+        let mut l = lesson("agentprof:session.rereads", "2026-11-07T09:00:00Z");
+        l.meta.bound = Some(Bound {
+            max_median: Some(2.0),
+            max_mean: Some(3.0),
+            ..Bound::default()
+        });
+
+        // 0 post-adoption sessions: collecting, NOT unmeasurable.
+        let e0 = run_eval(&l, &[], &[], &cfg);
+        assert_eq!(e0.method, Some(Method::PostAdoptionBound));
+        assert_eq!(e0.verdict, Verdict::Collecting);
+        assert!(
+            e0.reason
+                .as_deref()
+                .unwrap()
+                .contains("0 of 3 session groups after adoption"),
+            "{:?}",
+            e0.reason
+        );
+
+        // Fewer than min_sessions: stays collecting even if early values exceed bound.
+        let early = vec![
+            session(
+                "claude",
+                "main",
+                "s1",
+                "2026-11-07T10:00:00Z",
+                r#","rereads":10"#,
+            ),
+            session(
+                "claude",
+                "main",
+                "s2",
+                "2026-11-07T11:00:00Z",
+                r#","rereads":10"#,
+            ),
+        ];
+        let e2 = run_eval(&l, &early, &[], &cfg);
+        assert_eq!(e2.verdict, Verdict::Collecting);
+        assert_eq!(e2.after.n, 2);
+
+        // Multi-session subagent trees count by group against min_sessions.
+        let clustered = vec![
+            session(
+                "claude",
+                "main",
+                "r1",
+                "2026-11-07T10:00:00Z",
+                r#","rereads":1"#,
+            ),
+            session(
+                "claude",
+                "subagent",
+                "sub1",
+                "2026-11-07T10:05:00Z",
+                r#","parent_id":"r1","rereads":1"#,
+            ),
+            session(
+                "claude",
+                "subagent",
+                "sub2",
+                "2026-11-07T10:10:00Z",
+                r#","parent_id":"r1","rereads":1"#,
+            ),
+        ];
+        // 3 sessions in 2 strata/groups (1 main group + 1 subagent tree group) < 3.
+        let ec = run_eval(&l, &clustered, &[], &cfg);
+        assert_eq!(ec.after.n, 2);
+        assert_eq!(ec.after.sessions, Some(3));
+        assert_eq!(ec.verdict, Verdict::Collecting);
+
+        // Exact boundary equality passes (within bound, inconclusive, no signal spam).
+        let ok = vec![
+            session(
+                "claude",
+                "main",
+                "s1",
+                "2026-11-07T10:00:00Z",
+                r#","rereads":2"#,
+            ),
+            session(
+                "claude",
+                "main",
+                "s2",
+                "2026-11-07T11:00:00Z",
+                r#","rereads":2"#,
+            ),
+            session(
+                "claude",
+                "main",
+                "s3",
+                "2026-11-07T12:00:00Z",
+                r#","rereads":5"#,
+            ),
+        ];
+        let e_ok = run_eval(&l, &ok, &[], &cfg);
+        assert_eq!(e_ok.verdict, Verdict::Inconclusive);
+        assert_eq!(e_ok.after.median, Some(2.0));
+        assert_eq!(e_ok.after.mean, Some(3.0));
+        assert_eq!(e_ok.excluded, 0);
+        assert!(
+            e_ok.reason
+                .as_deref()
+                .unwrap()
+                .contains("within post-adoption bound"),
+            "{:?}",
+            e_ok.reason
+        );
+        let line = e_ok.line();
+        assert!(
+            line.contains("median 2, mean 3 (n 3 session groups from 3 sessions)"),
+            "{line}"
+        );
+
+        // Breaching the bound produces Verdict::Worse and names each breach.
+        let bad = vec![
+            session(
+                "claude",
+                "main",
+                "s1",
+                "2026-11-07T10:00:00Z",
+                r#","rereads":3"#,
+            ),
+            session(
+                "claude",
+                "main",
+                "s2",
+                "2026-11-07T11:00:00Z",
+                r#","rereads":4"#,
+            ),
+            session(
+                "claude",
+                "main",
+                "s3",
+                "2026-11-07T12:00:00Z",
+                r#","rereads":5"#,
+            ),
+        ];
+        let e_bad = run_eval(&l, &bad, &[], &cfg);
+        assert_eq!(e_bad.verdict, Verdict::Worse);
+        assert!(
+            e_bad
+                .reason
+                .as_deref()
+                .unwrap()
+                .contains("median 4 > 2, mean 4 > 3"),
+            "{:?}",
+            e_bad.reason
+        );
+
+        // Lower bounds (e.g. cache hit ratio) catch drops below the SLA floor.
+        let mut floor = lesson("agentprof:session.cache_hit", "2026-11-07T09:00:00Z");
+        floor.meta.bound = Some(Bound {
+            min_median: Some(0.8),
+            min_mean: Some(0.75),
+            ..Bound::default()
+        });
+        let low = vec![
+            session(
+                "claude",
+                "main",
+                "s1",
+                "2026-11-07T10:00:00Z",
+                r#","cache_hit":0.5"#,
+            ),
+            session(
+                "claude",
+                "main",
+                "s2",
+                "2026-11-07T11:00:00Z",
+                r#","cache_hit":0.6"#,
+            ),
+            session(
+                "claude",
+                "main",
+                "s3",
+                "2026-11-07T12:00:00Z",
+                r#","cache_hit":0.7"#,
+            ),
+        ];
+        let e_low = run_eval(&floor, &low, &[], &cfg);
+        assert_eq!(e_low.verdict, Verdict::Worse);
+        assert!(
+            e_low
+                .reason
+                .as_deref()
+                .unwrap()
+                .contains("median 0.60 < 0.80, mean 0.60 < 0.75"),
+            "{:?}",
+            e_low.reason
+        );
+
+        // Missing numeric field on post-adoption sessions is unmeasurable.
+        let missing_field = vec![session("claude", "main", "s1", "2026-11-07T10:00:00Z", "")];
+        let e_missing = run_eval(&l, &missing_field, &[], &cfg);
+        assert_eq!(e_missing.verdict, Verdict::Unmeasurable);
+        assert!(
+            e_missing
+                .reason
+                .as_deref()
+                .unwrap()
+                .contains("no session has a numeric `rereads`"),
+            "{:?}",
+            e_missing.reason
+        );
+
+        // JSON round-trip preserves `method: "post-adoption-bound"` and `bound`.
+        let json = serde_json::to_string(&e_bad).unwrap();
+        assert!(json.contains(r#""method":"post-adoption-bound""#), "{json}");
+        assert!(json.contains(r#""max_median":2.0"#), "{json}");
+        let round: Evaluation = serde_json::from_str(&json).unwrap();
+        assert_eq!(round, e_bad);
+    }
+
+    #[test]
+    fn post_adoption_bound_on_finding_rule_and_check_run_guard() {
+        let cfg = EvaluateConfig {
+            min_sessions: 4,
+            ..EvaluateConfig::default()
+        };
+        let mut l = lesson("agentprof:file-reread", "2026-11-07T09:00:00Z");
+        l.meta.bound = Some(Bound {
+            max_rate: Some(0.1),
+            ..Bound::default()
+        });
+        // 1 session before adoption (< min_sessions), 4 after, 0 findings anywhere.
+        let s = vec![
+            session("claude", "main", "b0", "2026-11-07T08:00:00Z", ""),
+            session("claude", "main", "a0", "2026-11-07T10:00:00Z", ""),
+            session("claude", "main", "a1", "2026-11-07T11:00:00Z", ""),
+            session("claude", "main", "a2", "2026-11-07T12:00:00Z", ""),
+            session("claude", "main", "a3", "2026-11-07T13:00:00Z", ""),
+        ];
+        // Clean Day-1 repo with empty findings passes the rate bound instead of
+        // being marked unmeasurable.
+        let e_clean = run_eval(&l, &s, &[], &cfg);
+        assert_eq!(e_clean.method, Some(Method::PostAdoptionBound));
+        assert_eq!(e_clean.verdict, Verdict::Inconclusive);
+        assert_eq!(e_clean.before.n, 1);
+        assert_eq!(e_clean.after.n, 4);
+        assert_eq!(e_clean.after.rate, Some(0.0));
+
+        // One flagged post-adoption session gives 25% > 10% -> Worse.
+        let f = vec![agent_finding("claude:a2")];
+        let e_breach = run_eval(&l, &s, &f, &cfg);
+        assert_eq!(e_breach.verdict, Verdict::Worse);
+        assert!(
+            e_breach
+                .reason
+                .as_deref()
+                .unwrap()
+                .contains("rate 25.0% > 10.0%"),
+            "{:?}",
+            e_breach.reason
+        );
+
+        // Declaring a bound on a check-run metric reports a clear unmeasurable error.
+        let mut check_lesson = lesson("claimcheck:source-text-missing", "2026-11-03");
+        check_lesson.meta.bound = Some(Bound {
+            max_rate: Some(0.1),
+            ..Bound::default()
+        });
+        let runs = three_and_three(1, 1);
+        let e_check = evaluate(
+            &check_lesson,
+            &Inputs {
+                runs: &runs,
+                configured: &["claims"],
+                findings: &[],
+                sessions: Err("none"),
+                settings: &cfg,
+                commit_times: &|| None,
+            },
+            utc_date,
+        );
+        assert_eq!(e_check.verdict, Verdict::Unmeasurable);
+        assert!(
+            e_check
+                .reason
+                .as_deref()
+                .unwrap()
+                .contains("apply only to agent-session metrics"),
+            "{:?}",
+            e_check.reason
         );
     }
 }

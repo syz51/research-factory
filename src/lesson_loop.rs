@@ -666,6 +666,10 @@ fn summary(r: &Record, sigs: &[Signal]) -> String {
             && e.verdict == crate::evaluate::Verdict::Collecting
         {
             "described"
+        } else if e.method == Some(crate::evaluate::Method::PostAdoptionBound)
+            && e.verdict == crate::evaluate::Verdict::Inconclusive
+        {
+            "within-bound"
         } else {
             e.verdict.as_str()
         };

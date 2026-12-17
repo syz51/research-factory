@@ -128,6 +128,9 @@ fn measured(e: &Evaluation) -> String {
         Some(Method::ConditionalBinomial) => {
             "exact conditional binomial test on findings introduced per new unit of checked text, over intervals between clean check runs on consecutive commits; given the total introduced, the after side's count is binomial with its share of the new units"
         }
+        Some(Method::PostAdoptionBound) => {
+            "post-adoption SLA bound on post-adoption session groups (requires at least `min_sessions` groups after adoption; no pre-adoption baseline needed)"
+        }
         None => "none",
     };
     let _ = writeln!(
@@ -136,6 +139,9 @@ fn measured(e: &Evaluation) -> String {
         e.metric.as_deref().unwrap_or("none")
     );
     let _ = writeln!(out, "- Method: {method}");
+    if let Some(bound) = &e.bound {
+        let _ = writeln!(out, "- Bound: {}", bound.describe());
+    }
     let side = |s: &crate::evaluate::Side| {
         let count = match s.sessions {
             Some(sessions) if sessions == s.n => format!("{sessions} sessions"),
@@ -233,6 +239,7 @@ fn summary(e: &Evaluation) -> String {
         Some(Method::Descriptive) => "descriptive",
         Some(Method::ClusterPermutation) => "cluster permutation",
         Some(Method::ConditionalBinomial) => "conditional binomial",
+        Some(Method::PostAdoptionBound) => "post-adoption bound",
         None => "",
     };
     match (e.verdict, e.p_lower, e.p_upper) {
@@ -310,6 +317,22 @@ pub fn derive(
                     .unwrap_or_default()
                 ),
             ),
+            (Verdict::Worse, Status::Adopted | Status::Verified)
+                if e.method == Some(Method::PostAdoptionBound) =>
+            {
+                (
+                    "lesson-worse",
+                    format!("Revise or retire lesson {id}: post-adoption bound breached"),
+                    format!(
+                        "Its post-adoption metric breached the declared bound{}. Revise the rule in `{file}`, adjust the bound if its target changed, or retire the lesson:\n\n\
+                         ```sh\nlab lesson set {id} retired --note \"lab evaluate: {note}\"\n```\n",
+                        e.bound
+                            .as_ref()
+                            .map(|b| format!(" ({})", b.describe()))
+                            .unwrap_or_default()
+                    ),
+                )
+            }
             (Verdict::Worse, Status::Adopted | Status::Verified) => (
                 "lesson-worse",
                 format!("Revise or retire lesson {id}: its metric got worse"),
@@ -326,7 +349,7 @@ pub fn derive(
                 format!(
                     "This metric cannot show whether the lesson helps. Choose a metric that can (edit `metric:` in `{file}`; \
                      a finding rule as `tool: <tool>, rule: <rule>`, or a numeric session field as `rule: session.<field>`), \
-                     or decide on other evidence:\n\n\
+                     add a post-adoption SLA `bound:` when no pre-adoption baseline exists, or decide on other evidence:\n\n\
                      ```sh\nlab lesson set {id} verified --force --note \"<the evidence>\"\nlab lesson set {id} retired --note \"<why>\"\n```\n"
                 ),
             ),
@@ -689,6 +712,7 @@ mod tests {
                 tags: vec![],
                 rule: "r".into(),
                 metric: Some("claimcheck:quote-not-found".parse().unwrap()),
+                bound: None,
                 created: "2026-11-01".into(),
                 updated: "2026-11-01".into(),
                 adopted: Some("2026-11-01".into()),
@@ -733,6 +757,7 @@ mod tests {
                 version_changed: Default::default(),
             }),
             measure: None,
+            bound: None,
         };
         let one = |e: Evaluation| {
             derive(
@@ -1010,6 +1035,110 @@ mod tests {
                 "it's".into()
             ]),
             "agentprof scan 'a b' 'it'\\''s'"
+        );
+    }
+
+    #[test]
+    fn post_adoption_bound_signals_only_on_breach() {
+        use crate::evaluate::{Method, Side, Unit};
+        use crate::lessons::{Bound, Kind, Meta};
+
+        let bound = Bound {
+            max_median: Some(2.0),
+            ..Bound::default()
+        };
+        let lesson = Lesson {
+            path: "lessons/sla.md".into(),
+            meta: Meta {
+                id: "sla".into(),
+                title: "Keep rereads low".into(),
+                kind: Kind::Bad,
+                status: Status::Adopted,
+                scope: "workflow".into(),
+                tags: vec![],
+                rule: "Read by section.".into(),
+                metric: Some("agentprof:session.rereads".parse().unwrap()),
+                bound: Some(bound.clone()),
+                created: "2026-11-01".into(),
+                updated: "2026-11-01".into(),
+                adopted: Some("2026-11-01T09:00:00Z".into()),
+                reviewed: None,
+                evidence: vec![],
+            },
+            body: String::new(),
+        };
+        let eval = |verdict: Verdict, reason: &str| Evaluation {
+            schema: crate::evaluate::SCHEMA.into(),
+            lesson: "sla".into(),
+            lesson_status: Status::Adopted,
+            metric: Some("agentprof:session.rereads".into()),
+            unit: Some(Unit::SessionGroup),
+            method: Some(Method::PostAdoptionBound),
+            verdict,
+            reason: Some(reason.into()),
+            adopted: Some("2026-11-01T09:00:00Z".into()),
+            before: Side::default(),
+            after: Side {
+                n: 10,
+                sessions: Some(10),
+                median: Some(4.0),
+                mean: Some(4.5),
+                ..Side::default()
+            },
+            p_lower: None,
+            p_upper: None,
+            strata: vec![],
+            excluded: 0,
+            sessions_needed: None,
+            min_sessions: 10,
+            alpha: 0.05,
+            baseline_days: 90,
+            introduced: None,
+            measure: None,
+            bound: Some(bound.clone()),
+        };
+
+        let quiet = derive(
+            "demo",
+            Path::new("."),
+            "2026-11-05T00:00:00Z",
+            std::slice::from_ref(&lesson),
+            &[eval(
+                Verdict::Inconclusive,
+                "within post-adoption bound (median <= 2)",
+            )],
+            &Uncovered::default(),
+            &[],
+        );
+        assert!(quiet.is_empty(), "{quiet:?}");
+
+        let breached = derive(
+            "demo",
+            Path::new("."),
+            "2026-11-05T00:00:00Z",
+            &[lesson],
+            &[eval(
+                Verdict::Worse,
+                "post-adoption bound breached: median 4 > 2",
+            )],
+            &Uncovered::default(),
+            &[],
+        );
+        assert_eq!(breached.len(), 1);
+        assert_eq!(breached[0].kind, "lesson-worse");
+        assert_eq!(breached[0].detail, "worse");
+        assert!(
+            breached[0].title.contains("post-adoption bound breached"),
+            "{}",
+            breached[0].title
+        );
+        assert!(
+            breached[0].body.contains("- Bound: median <= 2")
+                && breached[0]
+                    .body
+                    .contains("breached the declared bound (median <= 2)"),
+            "{}",
+            breached[0].body
         );
     }
 }
