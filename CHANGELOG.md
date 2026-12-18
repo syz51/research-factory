@@ -15,7 +15,7 @@ Notable changes to `research-factory` (`lab`), in reverse chronological order.
 
 - `lab search`: fold traditional and simplified Chinese scripts, tokenize one word per Han character, and match Chinese phrases across line ends.
 
-## 0.26.0 — 2026-11-14
+## 0.26.0 — 2026-11-18
 
 - `lab archive check`: emit an `ignored-link` warning for a link that a change adds to a git-ignored file.
 

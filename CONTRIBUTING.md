@@ -13,10 +13,12 @@ cd research-factory
 cargo test --locked
 ```
 
-Try initializing a throwaway project to inspect the generated `research.toml` and `lessons/README.md`:
+Try initializing a throwaway project in a temporary directory to inspect the generated `research.toml` and `lessons/README.md`:
 
 ```sh
-cargo run -- init --name demo
+lab_bin="$PWD/target/debug/lab"
+cargo build --bin lab
+(cd "$(mktemp -d)" && "$lab_bin" init --name demo)
 ```
 
 ## Before you push

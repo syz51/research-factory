@@ -177,9 +177,9 @@ Gives a record a new id: renames its file, changes its `id` and title heading, u
 
 The duplicate check: lists the records that hold most of the weight of a record's title and aliases, or of the words given. Prints `skipped: REASON` and exits `0` when the search fails. `lab archive check` runs it on each new record file as a `similar-record` warning.
 
-### `lab archive log [--since YYYY-MM-DD] [--record ID|PATH]`
+### `lab archive log [--since YYYY-MM-DD] [ID|PATH]`
 
-Lists the indexed records in date order as `date`, `kind`, `id`, `path`, and `summary` separated by tabs; with `--record`, lists the commits that changed one record.
+Lists the indexed records in date order as `date`, `kind`, `id`, `path`, and `summary` separated by tabs; with a positional `ID` or `PATH`, lists the commits that changed that record.
 
 ## Full-text search, graph navigation, and MCP
 
