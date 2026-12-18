@@ -1,0 +1,51 @@
+name: Bug report
+description: Something in lab or the research-factory contracts produces a wrong result or error.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This repository is public. Use minimal synthetic excerpts rather than private
+        documents. Report security problems privately instead (see SECURITY.md).
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - lab check / baseline / --new-only / --at replay
+        - lab brief / retro / lesson
+        - lab evaluate / loop / signals
+        - lab archive (index / seal / check / done / next / renumber)
+        - lab search / open / related / mcp
+        - Shared schemas / docs/interfaces.md
+        - Agent skill (skill/research-factory)
+        - Docs / packaging / CI
+    validations:
+      required: true
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: What command and input you ran, what you expected, and what lab reported.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal reproducer
+      description: Minimal research.toml, lesson/record snippet, and command sequence.
+      render: text
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: Output of `lab --version`, or the commit you built.
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      placeholder: macOS 15 arm64 / Ubuntu 24.04 x86_64, rustc 1.99.1

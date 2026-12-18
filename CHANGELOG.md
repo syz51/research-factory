@@ -1,0 +1,151 @@
+# Changelog
+
+Notable changes to `research-factory` (`lab`), in reverse chronological order.
+
+## 0.28.0 — 2026-12-17
+
+- `lab evaluate` and `lab lesson add/set`: accept RFC 3339 timestamps in `adopted` (in addition to `YYYY-MM-DD`) so mid-day adoptions avoid same-day baseline contamination.
+- `lab evaluate`: add optional frontmatter `bound:` (`max_median`, `min_median`, `max_mean`, `min_mean` on `session.<field>`; `max_rate`, `min_rate` on a finding rule) for post-adoption SLA checks (`post-adoption-bound`) on founding or Day-1 lessons without pre-adoption baselines.
+
+## 0.27.1 — 2026-11-22
+
+- `lab search` and `lab archive check`: ask git about the symbolic link itself when a path lies below an ignored symlink (such as a linked `sources/text` in a linked worktree).
+
+## 0.27.0 — 2026-11-20
+
+- `lab search`: fold traditional and simplified Chinese scripts, tokenize one word per Han character, and match Chinese phrases across line ends.
+
+## 0.26.0 — 2026-11-18
+
+- `lab archive check`: emit an `ignored-link` warning for a link that a change adds to a git-ignored file.
+
+## 0.25.2 — 2026-11-16
+
+- Performance and concurrency improvements across check history loading, archive walking, board export overlap, and batch search; updated `docs/state-machines.md`.
+
+## 0.25.1 — 2026-11-14
+
+- `lab search`: report on stderr when paper texts are read from the main checkout in a linked worktree.
+
+## 0.25.0 — 2026-11-14
+
+- `lab loop`: add `[lab.loop] home` so loops run only in the configured home checkout and exit `0` with a note in clones or copies.
+
+## 0.24.0 — 2026-11-14
+
+- `lab check`: skip storing a linked-worktree run whose findings name git-ignored files present only in the main checkout.
+
+## 0.23.0 — 2026-11-14
+
+- `lab check` and `lab archive done`: skip storing a clean run that repeats the newest stored run for the same text, checks, measures, and error/warning findings.
+
+## 0.22.0 — 2026-11-13
+
+- `lab search --refresh-board`: cache the board export for the `board` scope (default `board_max_age = 15` minutes) and refresh stale caches in the background without blocking queries.
+
+## 0.21.6 — 2026-11-12
+
+- `lab archive renumber`: rename a record to a new id, update its front matter, heading, links, and id lists, and list remaining mentions and sealed links.
+
+## 0.21.5 — 2026-11-12
+
+- `lab search`: keep extracted text passages stable when a structure file is stale.
+
+## 0.21.4 — 2026-11-12
+
+- `lab archive check`: add `id-taken-on-default-branch` warning when a worktree record's id collides with a record added on the default branch since the merge base.
+
+## 0.21.3 — 2026-11-12
+
+- `lab archive next`: count ids already used on the default branch and in other worktrees.
+
+## 0.21.1 – 0.21.2 — 2026-11-12
+
+- `lab search`: preserve old anchors across index rebuilds; treat text sealed by an earlier status as sealed in kept links and `lab check --new-only`.
+
+## 0.21.0 — 2026-11-12
+
+- `lab check --new-only`: also gate errors and warnings added by a change to the files it touches, measured against today's checkers run on the merge base with the default branch.
+
+## 0.20.1 — 2026-11-12
+
+- `lab open` / `lab search`: keep every past anchor of a file's last 10 versions in the search index.
+
+## 0.20.0 — 2026-11-12
+
+- `lab archive check`: warn on links to untracked files (`untracked-link`).
+
+## 0.19.0 – 0.19.2 — 2026-11-12
+
+- `lab search`: adopt E1 weighted BM25 ranking (`title`/`heading` 4, `body` 1, `ids`/`aliases`/metadata 0.5, `summary` 0.25) with independent source-class/status priors, min-max scaled multi-phrasing fusion, per-section hits, file-head units, default scopes `notes,refs,texts`, opt-in `--fold` (with `--all` kept as a no-op), display-order `--run` docids, and exclusion of registry-listed texts from the `notes` scope.
+
+## 0.18.0 — 2026-11-12
+
+- `lab search`: list each scope once on index builds, keep paper-card notices without a registry, honor exact `--limit N` regardless of byte length, and filter injected session messages by rule.
+
+## 0.17.0 — 2026-11-12
+
+- Guard backward lesson status transitions, report dropped/tracked loop signals and unreadable loop records, and fail when a check exits `0` with error findings.
+
+## 0.16.0 – 0.16.1 — 2026-11-12
+
+- `lab search`: add scopes `refs`, `texts`, `files`, `sessions`, and `board`, stale structure/card detection, and search schema version 3.
+
+## 0.15.0 — 2026-11-12
+
+- Search graph and delivery: add `--cites`, `--links-to`, `--as-of`, `--since`, `--until` filters, `lab related`, `lab open`, and the `lab mcp` stdio server (`archive_search`, `archive_open`, `archive_related`).
+
+## 0.14.0 — 2026-11-12
+
+- Search learning loop: add query trace (`<state_dir>/lab/search-queries.jsonl`), `[lab.search] thesaurus`, `lab search --run` TREC export, `lab retro` missed-query/thesaurus review with `accept`/`reject`/`dismiss`/`retire`/`seed`, `lab archive similar`, and `lab archive next --title`.
+
+## 0.13.0 – 0.13.3 — 2026-11-12
+
+- `lab archive check`: add `[lab.archive.open_items]` (`open-item` rule), `[[lab.archive.allow]]` support for `open-item`, `research_parents` filtering for `task-without-record`, and full changed-file indexing in `lab archive done`.
+
+## 0.12.0 — 2026-11-12
+
+- Archive model 2 (`model = 2`): add git seal, record status and metadata rules, task links, `lab archive done`, `lab archive log`, `lab archive index --print`, `lab archive next --reserve`, and atomic index-before-seal in `lab archive update`.
+
+## 0.11.0 — 2026-11-12
+
+- `lab search`: add ranked SQLite FTS5 full-text search over project notes; map `lab archive find` to `lab search --in notes --records`.
+
+## 0.9.0 – 0.9.11 — 2026-11-08 – 2026-11-11
+
+- `lab check --at`: replay past commits in temporary git worktrees; record checker versions in check runs (`0.9.0`).
+- `lab archive check`: count links to offloaded files (`0.9.1`) and `[[lab.archive.kept_link]]` entries (`0.9.11`).
+- `lab evaluate`: per-rule unit selection (`0.9.2`), version-change flagging and latest-version interval filtering (`0.9.3`, `0.9.6`, `0.9.7`), summed cited/uncited denominators for evidence-label rules (`0.9.4`), and clear reporting when no commit predates adoption (`0.9.5`).
+- Linked git worktrees: share main checkout loop execution (`0.9.8`), loop brief display (`0.9.9`), and git-ignored inputs across `evaluate`, `retro`, `brief`, `check`, and `archive check` (`0.9.10`).
+
+## 0.8.0 — 2026-11-08
+
+- Store `rf.measure/1` records in check runs and evaluate check-run lessons with an exact conditional binomial test over clean consecutive-commit intervals.
+
+## 0.7.0 — 2026-11-08
+
+- Record git commit and worktree dirty status in check runs; count `lab retro` agent findings per session group.
+
+## 0.6.0 – 0.6.1 — 2026-11-08
+
+- Add `lab lesson review` (`reviewed:` frontmatter) to mark unfixable introduced check-run findings as reviewed; always emit `evidence` (`[]` when empty) in finding records.
+
+## 0.5.0 — 2026-11-08
+
+- Describe check-run lessons by findings introduced since adoption.
+
+## 0.4.0 — 2026-11-07
+
+- Evaluate agent-session lessons in root-plus-subagent session groups.
+
+## 0.3.0 — 2026-11-07
+
+- Add stratified lesson evaluation (`lab evaluate`) and unattended measurement/notification (`lab loop`).
+
+## 0.2.0 — 2026-11-07
+
+- Add `lab archive` (`index`, `seal`, `update`, `check`, `find`, `next`) for generated indexes, append-only seals, and link/metadata checks.
+
+## 0.1.0 — 2026-11-07
+
+- Initial release: `lab` CLI (`init`, `check`, `baseline`, `brief`, `retro`, `lesson`), shared interfaces, accuracy method, and agent skill.

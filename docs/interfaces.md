@@ -716,7 +716,7 @@ Since lab 0.24.0, `lab check` and `lab archive done` in a linked git worktree st
 
 ## 8. Conventions every repository follows
 
-- Rust edition 2024, `rust-version = "1.99"`, stable toolchain. MIT OR Apache-2.0 licence files.
+- Rust edition 2024, declared `rust-version` matching each crate's lowest CI-verified MSRV (tested by an `msrv` CI job), stable toolchain. MIT OR Apache-2.0 licence files.
 - `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and `cargo test` pass, and a GitHub Actions workflow runs them.
 - Network access happens only in explicit commands, goes through a client that spaces requests per host and retries 429 and 5xx with backoff, and identifies itself with a generic user agent (`<tool>/<version>`). No email address or personal data in requests.
 - Tests use synthetic fixtures. Nothing from a private project, no personal data and no absolute home-directory paths enter a repository.
