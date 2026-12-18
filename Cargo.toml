@@ -2,9 +2,10 @@
 name = "research-factory"
 version = "0.28.0"
 edition = "2024"
-rust-version = "1.99"
+rust-version = "1.89"
 description = "lab: quality gate, lessons ledger and retrospectives for agent-driven research projects"
 license = "MIT OR Apache-2.0"
+homepage = "https://github.com/syz51/research-factory"
 repository = "https://github.com/syz51/research-factory"
 readme = "README.md"
 publish = false
