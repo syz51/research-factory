@@ -653,9 +653,11 @@ pub fn evaluate(
     let has_session_source = inputs.findings.iter().any(|f| f.tool == metric.tool)
         || (lesson.meta.bound.is_some()
             && metric.tool == "agentprof"
-            && inputs.agent_findings_read
-            && inputs.sessions.is_ok());
-    if rule_reported_by_check || (!required.is_empty() && !has_session_source) {
+            && inputs.agent_findings_read);
+    let fallback_to_check_runs = !required.is_empty()
+        && !has_session_source
+        && !(lesson.meta.bound.is_some() && metric.tool == "agentprof");
+    if rule_reported_by_check || fallback_to_check_runs {
         if lesson.meta.bound.is_some() {
             return e.unmeasurable(
                 "post-adoption bounds apply only to agent-session metrics, not check-run metrics",
@@ -685,9 +687,9 @@ pub fn evaluate(
 /// Check-run findings introduced since adoption, and a verdict from the
 /// intervals between clean, measured runs.
 ///
-/// A run counts when every configured check that has reported the metric's
-/// tool ran to completion in it, so a failed or partial (`--only`) run is
-/// not mistaken for a clean one.
+/// A run counts when every configured check that has reported a non-`session.*`
+/// finding for the metric's tool ran to completion in it, so a failed or
+/// partial (`--only`) run is not mistaken for a clean one.
 ///
 /// Findings are keyed by message and data (the rule is the metric's), not by
 /// fingerprint, whose file path makes moved text look new; a checker's data
@@ -4397,32 +4399,81 @@ mod tests {
 
         // Case 3: Day-1 post-adoption rate bound on `agentprof:tool-error-streak` with
         // empty findings still routes to `sessions()` instead of being rejected as a
-        // check-run metric.
+        // check-run metric, both when the check emits a `session.*` rule and when it
+        // emits a different non-`session.*` rule (non-empty `required`).
         let mut bounded = lesson("agentprof:tool-error-streak", "2026-11-01");
         bounded.meta.bound = Some(Bound {
             max_rate: Some(0.1),
             ..Bound::default()
         });
-        let e_bound = evaluate(
+        for runs in [&runs_with_session_rule, &runs_with_other_rule] {
+            let e_bound = evaluate(
+                &bounded,
+                &Inputs {
+                    runs,
+                    configured: &["loop-a-sla"],
+                    findings: &[],
+                    agent_findings_read: true,
+                    sessions: Ok(&s),
+                    settings: &cfg,
+                    commit_times: &|| None,
+                },
+                utc_date,
+            );
+            assert_eq!(
+                e_bound.method,
+                Some(Method::PostAdoptionBound),
+                "{e_bound:?}"
+            );
+            assert_eq!(e_bound.verdict, Verdict::Inconclusive, "{e_bound:?}");
+            assert_eq!(e_bound.after.rate, Some(0.0), "{e_bound:?}");
+        }
+
+        // Case 4: Bounded `agentprof` lesson with unreadable agent-session inputs is
+        // not misclassified as a check-run metric when a check reported another rule.
+        let e_unread = evaluate(
             &bounded,
             &Inputs {
-                runs: &runs_with_session_rule,
+                runs: &runs_with_other_rule,
                 configured: &["loop-a-sla"],
                 findings: &[],
-                agent_findings_read: true,
+                agent_findings_read: false,
                 sessions: Ok(&s),
                 settings: &cfg,
                 commit_times: &|| None,
             },
             utc_date,
         );
+        assert_eq!(e_unread.verdict, Verdict::Unmeasurable, "{e_unread:?}");
         assert_eq!(
-            e_bound.method,
-            Some(Method::PostAdoptionBound),
-            "{e_bound:?}"
+            e_unread.reason.as_deref(),
+            Some("no configured check or agent session has reported a `agentprof` finding"),
+            "{e_unread:?}"
         );
-        assert_eq!(e_bound.verdict, Verdict::Inconclusive, "{e_bound:?}");
-        assert_eq!(e_bound.after.rate, Some(0.0), "{e_bound:?}");
+
+        let e_no_sessions = evaluate(
+            &bounded,
+            &Inputs {
+                runs: &runs_with_other_rule,
+                configured: &["loop-a-sla"],
+                findings: &[],
+                agent_findings_read: true,
+                sessions: Err("sessions.jsonl: not found"),
+                settings: &cfg,
+                commit_times: &|| None,
+            },
+            utc_date,
+        );
+        assert_eq!(
+            e_no_sessions.verdict,
+            Verdict::Unmeasurable,
+            "{e_no_sessions:?}"
+        );
+        assert_eq!(
+            e_no_sessions.reason.as_deref(),
+            Some("sessions file unreadable: sessions.jsonl: not found"),
+            "{e_no_sessions:?}"
+        );
     }
 
     #[test]
