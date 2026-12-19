@@ -637,14 +637,25 @@ pub fn evaluate(
             place,
         );
     }
-    let required: BTreeSet<&str> = inputs
-        .runs
-        .iter()
-        .flat_map(|r| r.items.iter())
-        .filter(|i| i.finding.tool == metric.tool && inputs.configured.contains(&i.check.as_str()))
-        .map(|i| i.check.as_str())
-        .collect();
-    if !required.is_empty() {
+    let mut rule_reported_by_check = false;
+    let mut required: BTreeSet<&str> = BTreeSet::new();
+    for item in inputs.runs.iter().flat_map(|r| r.items.iter()) {
+        if item.finding.tool == metric.tool
+            && !item.finding.rule.starts_with(SESSION_FIELD)
+            && inputs.configured.contains(&item.check.as_str())
+        {
+            required.insert(item.check.as_str());
+            if item.finding.rule == metric.rule {
+                rule_reported_by_check = true;
+            }
+        }
+    }
+    let has_session_source = inputs.findings.iter().any(|f| f.tool == metric.tool)
+        || (lesson.meta.bound.is_some()
+            && metric.tool == "agentprof"
+            && inputs.agent_findings_read
+            && inputs.sessions.is_ok());
+    if rule_reported_by_check || (!required.is_empty() && !has_session_source) {
         if lesson.meta.bound.is_some() {
             return e.unmeasurable(
                 "post-adoption bounds apply only to agent-session metrics, not check-run metrics",
@@ -662,12 +673,7 @@ pub fn evaluate(
             &date_of,
         );
     }
-    if inputs.findings.iter().any(|f| f.tool == metric.tool)
-        || (lesson.meta.bound.is_some()
-            && metric.tool == "agentprof"
-            && inputs.agent_findings_read
-            && inputs.sessions.is_ok())
-    {
+    if has_session_source {
         return sessions(e, metric, None, lesson.meta.bound.as_ref(), inputs, place);
     }
     e.unmeasurable(format!(
@@ -4241,6 +4247,275 @@ mod tests {
                 .contains("apply only to agent-session metrics"),
             "{:?}",
             e_check.reason
+        );
+    }
+
+    fn custom_check_run(at: &str, check: &str, tool: &str, rule: &str, subjects: &[&str]) -> Run {
+        let findings: Vec<Finding> = subjects
+            .iter()
+            .enumerate()
+            .map(|(i, subject)| {
+                let mut f = Finding::lab(rule, Severity::Warn, subject, format!("msg {i}"));
+                f.tool = tool.into();
+                f
+            })
+            .collect();
+        let fps = finding::fingerprints(&findings);
+        let items: Vec<Item> = findings
+            .into_iter()
+            .zip(fps)
+            .map(|(finding, fingerprint)| Item {
+                schema: ITEM_SCHEMA.into(),
+                check: check.into(),
+                fingerprint,
+                finding,
+            })
+            .collect();
+        Run {
+            path: format!("{at}.jsonl").into(),
+            header: RunHeader {
+                schema: RUN_SCHEMA.into(),
+                at: at.into(),
+                commit: None,
+                dirty: None,
+                replayed: false,
+                checks: vec![CheckOutcome {
+                    name: check.into(),
+                    command: vec![],
+                    exit: Some(0),
+                    status: "ok".into(),
+                    findings: items.len(),
+                    unparsed: 0,
+                    duration_ms: 0,
+                    version: None,
+                    uncommitted_inputs: Vec::new(),
+                }],
+            },
+            items,
+            measures: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn check_run_with_other_agentprof_rule_does_not_hijack_session_rules() {
+        let cfg = EvaluateConfig {
+            min_sessions: 4,
+            ..EvaluateConfig::default()
+        };
+        let mut s = Vec::new();
+        let mut f = Vec::new();
+        for i in 0..8 {
+            let id = format!("b{i}");
+            s.push(session(
+                "antigravity",
+                "main",
+                &id,
+                "2026-10-15T12:00:00Z",
+                "",
+            ));
+            let mut finding = Finding::lab(
+                "tool-error-streak",
+                Severity::Warn,
+                &format!("antigravity:{id}"),
+                "repeated tool error".into(),
+            );
+            finding.tool = "agentprof".into();
+            f.push(finding);
+        }
+        for i in 0..8 {
+            let id = format!("a{i}");
+            s.push(session(
+                "antigravity",
+                "main",
+                &id,
+                "2026-11-05T12:00:00Z",
+                "",
+            ));
+        }
+
+        // Case 1: `loop-a-sla` emits `(tool="agentprof", rule="session.tools.run_command.errors")`.
+        let runs_with_session_rule = vec![
+            custom_check_run(
+                "2026-11-02T00:00:00Z",
+                "loop-a-sla",
+                "agentprof",
+                "session.tools.run_command.errors",
+                &["antigravity:b0"],
+            ),
+            custom_check_run(
+                "2026-11-04T00:00:00Z",
+                "loop-a-sla",
+                "agentprof",
+                "session.tools.run_command.errors",
+                &["antigravity:a0"],
+            ),
+        ];
+        let l = lesson("agentprof:tool-error-streak", "2026-11-01");
+        let e = evaluate(
+            &l,
+            &Inputs {
+                runs: &runs_with_session_rule,
+                configured: &["loop-a-sla"],
+                findings: &f,
+                agent_findings_read: true,
+                sessions: Ok(&s),
+                settings: &cfg,
+                commit_times: &|| None,
+            },
+            utc_date,
+        );
+        assert_eq!(e.unit, Some(Unit::SessionGroup), "{e:?}");
+        assert_eq!(e.method, Some(Method::StratifiedHypergeometric), "{e:?}");
+        assert_eq!((e.before.n, e.before.positives), (8, Some(8)), "{e:?}");
+        assert_eq!((e.after.n, e.after.positives), (8, Some(0)), "{e:?}");
+        assert_eq!(e.verdict, Verdict::Improved, "{e:?}");
+
+        // Case 2: `loop-a-sla` emits a non-`session.*` agentprof rule (`custom-sla-rule`),
+        // which still must not hijack `agentprof:tool-error-streak`.
+        let runs_with_other_rule = vec![custom_check_run(
+            "2026-11-04T00:00:00Z",
+            "loop-a-sla",
+            "agentprof",
+            "custom-sla-rule",
+            &["antigravity:a0"],
+        )];
+        let e_other = evaluate(
+            &l,
+            &Inputs {
+                runs: &runs_with_other_rule,
+                configured: &["loop-a-sla"],
+                findings: &f,
+                agent_findings_read: true,
+                sessions: Ok(&s),
+                settings: &cfg,
+                commit_times: &|| None,
+            },
+            utc_date,
+        );
+        assert_eq!(e_other.unit, Some(Unit::SessionGroup), "{e_other:?}");
+        assert_eq!(e_other.verdict, Verdict::Improved, "{e_other:?}");
+
+        // Case 3: Day-1 post-adoption rate bound on `agentprof:tool-error-streak` with
+        // empty findings still routes to `sessions()` instead of being rejected as a
+        // check-run metric.
+        let mut bounded = lesson("agentprof:tool-error-streak", "2026-11-01");
+        bounded.meta.bound = Some(Bound {
+            max_rate: Some(0.1),
+            ..Bound::default()
+        });
+        let e_bound = evaluate(
+            &bounded,
+            &Inputs {
+                runs: &runs_with_session_rule,
+                configured: &["loop-a-sla"],
+                findings: &[],
+                agent_findings_read: true,
+                sessions: Ok(&s),
+                settings: &cfg,
+                commit_times: &|| None,
+            },
+            utc_date,
+        );
+        assert_eq!(
+            e_bound.method,
+            Some(Method::PostAdoptionBound),
+            "{e_bound:?}"
+        );
+        assert_eq!(e_bound.verdict, Verdict::Inconclusive, "{e_bound:?}");
+        assert_eq!(e_bound.after.rate, Some(0.0), "{e_bound:?}");
+    }
+
+    #[test]
+    fn check_run_reporting_exact_tool_and_rule_still_routes_to_check_runs() {
+        let cfg = EvaluateConfig {
+            min_sessions: 2,
+            ..EvaluateConfig::default()
+        };
+        let s = vec![
+            session("antigravity", "main", "b0", "2026-10-15T12:00:00Z", ""),
+            session("antigravity", "main", "a0", "2026-11-05T12:00:00Z", ""),
+        ];
+        let mut agent_f = Finding::lab(
+            "tool-error-streak",
+            Severity::Warn,
+            "antigravity:b0",
+            "repeated tool error".into(),
+        );
+        agent_f.tool = "agentprof".into();
+
+        // `custom-check` emits the exact `(agentprof, custom-sla-rule)`; `loop-a-sla`
+        // only emitted a `session.*` finding and did not run in `custom-check`'s runs.
+        let runs = vec![
+            custom_check_run(
+                "2026-11-02T00:00:00Z",
+                "loop-a-sla",
+                "agentprof",
+                "session.tools.run_command.errors",
+                &["antigravity:b0"],
+            ),
+            custom_check_run(
+                "2026-11-03T00:00:00Z",
+                "custom-check",
+                "agentprof",
+                "custom-sla-rule",
+                &["s1"],
+            ),
+            custom_check_run(
+                "2026-11-04T00:00:00Z",
+                "custom-check",
+                "agentprof",
+                "custom-sla-rule",
+                &["s1", "s2"],
+            ),
+        ];
+
+        let l = lesson("agentprof:custom-sla-rule", "2026-11-03");
+        let e = evaluate(
+            &l,
+            &Inputs {
+                runs: &runs,
+                configured: &["loop-a-sla", "custom-check"],
+                findings: &[agent_f.clone()],
+                agent_findings_read: true,
+                sessions: Ok(&s),
+                settings: &cfg,
+                commit_times: &|| None,
+            },
+            utc_date,
+        );
+        assert_eq!(e.unit, Some(Unit::Run), "{e:?}");
+        assert_eq!(e.method, Some(Method::Descriptive), "{e:?}");
+        assert_eq!(e.verdict, Verdict::Collecting, "{e:?}");
+        assert_eq!(e.after.n, 2, "{e:?}");
+        assert_eq!(e.introduced.as_ref().map(|i| i.count), Some(1), "{e:?}");
+
+        // Post-adoption bounds are still rejected when a check reports the exact `(tool, rule)`.
+        let mut bounded = l;
+        bounded.meta.bound = Some(Bound {
+            max_rate: Some(0.1),
+            ..Bound::default()
+        });
+        let e_bound = evaluate(
+            &bounded,
+            &Inputs {
+                runs: &runs,
+                configured: &["loop-a-sla", "custom-check"],
+                findings: &[agent_f],
+                agent_findings_read: true,
+                sessions: Ok(&s),
+                settings: &cfg,
+                commit_times: &|| None,
+            },
+            utc_date,
+        );
+        assert_eq!(e_bound.verdict, Verdict::Unmeasurable, "{e_bound:?}");
+        assert!(
+            e_bound
+                .reason
+                .as_deref()
+                .unwrap()
+                .contains("apply only to agent-session metrics"),
+            "{e_bound:?}"
         );
     }
 }
