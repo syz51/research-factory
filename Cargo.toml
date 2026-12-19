@@ -17,7 +17,7 @@ path = "src/main.rs"
 [dependencies]
 clap = { version = "4.6.7", features = ["derive"] }
 globset = { version = "0.4.21", default-features = false }
-jiff = "0.2.39"
+jiff = "1.1.1"
 regex = "1.13.1"
 rusqlite = { version = "0.42.0", features = ["bundled"] }
 serde = { version = "1.0.229", features = ["derive"] }
