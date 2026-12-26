@@ -31,13 +31,47 @@ Accuracy comes before speed. A value you cannot establish is reported as unknown
 
 ## Before reporting done
 
-1. If the project has an archive, run `lab archive update` first (with archive model 2, run `lab archive done` instead, and fix what it names until it exits 0). Then run `lab check --new-only`. It lists the errors that are not in the baseline and, with lab 0.21.0 or later, the errors and warnings this change adds to the files it touches, compared with the merge base of the default branch. Fix every one, or show that the finding is wrong and correct the checker or its configuration. Re-running the check does not clear it. Never delete or edit stored findings, and never run `lab baseline set` to make the gate pass; accepting findings into the baseline is a person's decision. Commit every check run the session stored, superseded ones included, with the text it checked: a rerun supersedes an earlier run without removing it, and a run that only a worktree holds is lost with the worktree. Commit the text first, then run the check, so that the run is clean. To check a head whose run is committed, such as main after a merge, run `lab check --new-only` again: since lab 0.23.0 it stores no run that checks the same text on the same day with the same checks, versions, measures, errors and warnings as the newest stored run, and prints `not stored`, so nothing is left to commit. If it prints `stored`, the results changed: commit that run too. Since lab 0.24.0, in a linked worktree that lacks git-ignored files the findings name and the main checkout has, such as source texts, it stores nothing and exits 2; copy those files in (masters: `uv run --script .claude/hooks/worktree-data.py seed`) and run it again.
+1. If the project has an archive, run `lab archive update` first (with archive model 2, run `lab archive done` instead, and fix what it names until it exits 0). Then run `lab check --new-only`. It lists the errors that are not in the baseline and, with lab 0.21.0 or later, the errors and warnings this change adds to the files it touches, compared with the merge base of the default branch. Fix every one, or show that the finding is wrong and correct the checker or its configuration. Re-running the check does not clear it. Never delete or edit stored findings, and never run `lab baseline set` to make the gate pass; accepting findings into the baseline is a person's decision. Commit every check run the session stored, superseded ones included, with the text it checked: a rerun supersedes an earlier run without removing it, and a run that only a worktree holds is lost with the worktree. Commit the text first, then run the check, so that the run is clean. To check a head whose run is committed, such as main after a merge, run `lab check --new-only` again: since lab 0.23.0 it stores no run that checks the same text on the same day with the same checks, versions, measures, errors and warnings as the newest stored run, and prints `not stored`, so nothing is left to commit. If it prints `stored`, the results changed: commit that run too. Since lab 0.24.0, in a linked worktree that lacks git-ignored files the findings name and the main checkout has, such as source texts, it stores nothing and exits 2; seed or copy those files in (for example via Orca's `orca.yaml` `scripts.setup`, `.worktreeinclude`, or a project seed script such as `uv run --script .claude/hooks/worktree-data.py seed`) and run it again.
 2. If something went wrong or worked unusually well in this session, record it: `lab lesson add --id <kebab-id> --title "<short title>" --kind bad|good --rule "<one imperative sentence>" --evidence <path:line or finding fingerprint>`. Add `--metric tool:rule` when a checker or `agentprof` rule measures it.
 3. Periodically, or when the brief or a signal asks, run `lab retro` and `lab evaluate`. Propose lessons for recurring rules; since lab 0.7.0 a rule's findings in one root session and its subagents count as one recurrence. Adopt a lesson only after reading its evidence. Mark it `verified` only when `lab evaluate` says `improved`, citing its numbers in the note; `collecting` and `inconclusive` mean wait, not success. For a check-run lesson, review the findings `lab evaluate` lists as introduced since adoption, fix them, and record the ones that cannot be fixed (such as findings in append-only files) with `lab lesson review <id> --count <n> --note "<what was found>"` (lab 0.6.0 or later). Its verdict needs intervals between clean, measured check runs (lab 0.8.0 or later, with the checker run with `--measure`); while it says `no baseline` or method `descriptive`, decide on the introduced findings with `--force` and a note. A person can supply the missing baseline by replaying commits from before adoption with `lab check --at <first>^..<last>` (lab 0.9.0 or later; `<first>..<last>` would leave out `<first>`), unless `lab evaluate` says no commit predates adoption in the before-window (lab 0.9.5 or later), since then no replay can; list git-ignored inputs, such as source texts, as the check's `uncommitted_inputs` first. Intervals across a checker version change are left out, and since lab 0.9.6 only intervals in the current checker versions count, and since lab 0.9.7 runs without a recorded version (stored before lab 0.9.0) count as the version of the next run stored, so after a checker update both sides start again, and a verdict built on runs from before lab 0.9.0 can drop to `collecting` with the lab update alone: replay every measured commit, before and after adoption, with `lab check --at <first>^..HEAD` to refill them. When `lab evaluate` or a `lesson-introduced` signal says the checker version changed (lab 0.9.3 or later), check whether the introduced findings come from the update before fixing text (`lab check --at` on the earlier run's commit shows what today's checker finds there). Fix those that new text caused; `lab lesson review` records all listed findings at once, so run it only when every remaining one comes from the update or cannot be fixed. claimcheck 0.2.0 and later print two units, which need lab 0.9.2 or later; an `uncited-claim` lesson then starts a new baseline in uncited sentences. Since lab 0.9.4 an `evidence-label` lesson counts citing and uncited sentences together, so its numbers, and possibly its verdict, change with the lab update alone; check its evaluation again after updating. With lab 0.9.5 or older, a checker update that changes what a unit counts, such as claimcheck 0.4.0 for `uncited-sentence`, mixes old and new counts until the baseline commits are replayed. Revise or retire a lesson whose verdict is `worse`, and give an `unmeasurable` one a metric that can show an effect (a finding rule, or a numeric session field such as `agentprof:session.max_prompt_tokens`) or decide on other evidence with `--force` and a note.
 
-## Running the loop from hooks
+## Running the loop from hooks and worktrees
 
-`lab loop` runs the `[lab.loop] measure` commands (such as `agentprof scan`), evaluates every lesson and sends each new or changed signal to the `notify` command; `lab brief` shows its results. To keep it running, add Claude Code hooks that start it at the start of each session and at the end of each turn (in `.claude/settings.json`):
+`lab loop` runs the `[lab.loop] measure` commands (such as `agentprof scan`), evaluates every lesson and sends each new or changed signal to the `notify` command; `lab brief` shows its results. Keep it running at the start of each session and at the end of each turn using your harness's lifecycle hooks.
+
+### Antigravity (CLI, Orca, and T3)
+
+Commit `.agents/hooks.json` at the repository root. Hook commands run with `.agents/` as their working directory and must emit a JSON object (such as `{}`) on stdout (`SessionStart` and `Stop` use flat handler lists without a `matcher` wrapper):
+
+```json
+{
+  "research-factory": {
+    "SessionStart": [
+      { "type": "command", "command": "cd .. && lab loop --background --if-older 15 >/dev/null 2>&1 || true; printf '{}\\n'", "timeout": 15 }
+    ],
+    "Stop": [
+      { "type": "command", "command": "cd .. && lab loop --background --if-older 15 >/dev/null 2>&1 || true; printf '{}\\n'", "timeout": 15 }
+    ]
+  }
+}
+```
+
+Projects that also run `lab brief`, worktree seeding, or `guard-check-runs.sh` from `.agents/hooks.json` can dispatch those events through a single project script (such as `.agents/scripts/antigravity-hook.sh`).
+
+### Orca worktree setup
+
+When running in Orca workspaces, commit `orca.yaml` at the repository root so each new Orca worktree runs your project's worktree initializer (seeding git-ignored inputs such as extracted source texts before `lab check --new-only` runs); pair it with `.worktreeinclude` if local ignored files should be copied into every worktree:
+
+```yaml
+scripts:
+  setup: bash scripts/init_worktree.sh
+```
+
+Committed customizations under `.agents/` (hooks, skills, and plugins) travel automatically with each worktree.
+
+### Claude Code
+
+Add `SessionStart` and `Stop` hooks in `.claude/settings.json`:
 
 ```json
 {
@@ -52,20 +86,39 @@ Accuracy comes before speed. A value you cannot establish is reported as unknown
 
 ## Archive search delivery
 
-The default is `lab mcp`, an MCP server with the tools `archive_search`, `archive_open` and `archive_related`. In experiment E4 (docs/experiments/e4-delivery/README.md in the research-factory repository) it was the only delivery that made agents search: 20 of 24 sessions, against 1 of 24 with the command line alone. Add it to the project's `.mcp.json`; `lab brief` then points to the tools:
+The default is `lab mcp`, an MCP server with the tools `archive_search`, `archive_open` and `archive_related`. In experiment E4 (docs/experiments/e4-delivery/README.md in the research-factory repository) it was the only delivery that made agents search: 20 of 24 sessions, against 1 of 24 with the command line alone.
+
+### Antigravity (CLI, Orca, and T3)
+
+Antigravity reads MCP servers from `mcp_config.json`, not `.mcp.json`. For repo-scoped delivery that travels into worktrees, commit a workspace plugin with `.agents/plugins/lab/plugin.json` (`{ "name": "lab" }`) and `.agents/plugins/lab/mcp_config.json` (or add the `lab` entry globally in `~/.gemini/config/mcp_config.json`):
+
+```json
+{ "mcpServers": { "lab": { "command": "lab", "args": ["mcp"] } } }
+```
+
+### Portable `.mcp.json` (Claude Code and `lab brief`)
+
+Add `.mcp.json` at the project root so Claude Code and other `.mcp.json`-aware hosts connect to `lab mcp` and so `lab brief` detects it and points sessions to the MCP tools (keep `.mcp.json` alongside `.agents/plugins/lab/mcp_config.json` in Antigravity/Orca/T3 projects):
 
 ```json
 { "mcpServers": { "lab": { "type": "stdio", "command": "lab", "args": ["mcp"] } } }
 ```
 
+### Other hosts
+
+In Codex or environments without MCP, register `lab mcp` in the host's MCP configuration if supported, or fall back to the CLI commands `lab search`, `lab open`, and `lab related`.
+
 Two other deliveries are in this skill, off by default; E4 found no gain from either:
 
-- `scripts/grep-hint.sh`, a `PostToolUse` hook with matcher `Grep|Bash` (`"command": "sh <skill dir>/scripts/grep-hint.sh"`, needs `jq`). After a grep under a project whose `research.toml` has `[lab.archive]` or `[lab.search]`, it adds one line that names `lab search`. It never blocks.
-- `agents/archivist.md`, a subagent that answers one question from the archive with anchors. Copy it to `.claude/agents/`.
+- `scripts/grep-hint.sh`, a Claude Code `PostToolUse` hook with matcher `Grep|Bash` (`"command": "sh <skill dir>/scripts/grep-hint.sh"`, needs `jq`). After a grep under a project whose `research.toml` has `[lab.archive]` or `[lab.search]`, it adds one line that names `lab search` via `additionalContext`. It never blocks. (Antigravity `PostToolUse` does not support `additionalContext`.)
+- `agents/archivist.md`, a portable subagent prompt that answers one question from the archive with anchors. Copy it to `.claude/agents/` in Claude Code, or load its instructions into a read-only custom subagent (for example via `define_subagent`) in Antigravity, Orca, T3, or another host.
 
 ## Guarding stored check runs
 
-`scripts/guard-check-runs.sh` is a `PreToolUse` hook (matcher `Bash|Edit|Write|MultiEdit|NotebookEdit`, `"command": "sh <skill dir>/scripts/guard-check-runs.sh"`, needs `jq`). It refuses a tool call that would delete or edit a run in `.research/lab/checks/`: `rm`, `mv`, `sed -i`, `find -delete`, `cp`, `tee` or a redirect onto a run, `git rm`, `git checkout` or `git restore` on a run, `rm -r` or `find -delete` from a directory that holds runs (also through a glob), `git clean` while a run is untracked, and file edits. Its message names this rule. It reads commands as text, so it guards against mistakes, not against intent.
+`scripts/guard-check-runs.sh` guards `.research/lab/checks/` from accidental deletion or edits (needs `jq`): `rm`, `mv`, `sed -i`, `find -delete`, `cp`, `tee` or a redirect onto a run, `git rm`, `git checkout` or `git restore` on a run, `rm -r` or `find -delete` from a directory that holds runs (also through a glob, while still allowing cleanup under scratch roots such as `$TMPDIR`, Antigravity `brain/*/scratch`, and Orca `chat-scratch`), `git clean` while a run is untracked, and file edits. Its message names this rule. It reads commands as text, so it guards against mistakes, not against intent.
+
+- **Antigravity (CLI, Orca, and T3)** — register a `PreToolUse` hook in `.agents/hooks.json` with matcher `run_command|edit_file|write_file` pointing at a small bridge script that maps Antigravity's camelCase `toolCall` (`name`, `args.CommandLine` / `args.Path`) to `guard-check-runs.sh`'s `tool_name` / `tool_input` stdin JSON and translates a `"deny"` `permissionDecision` back to `{"decision": "deny", "reason": "..."}` (emitting `{"decision": "allow"}` otherwise).
+- **Claude Code** — wire `scripts/guard-check-runs.sh` directly as a `PreToolUse` hook in `.claude/settings.json` with matcher `Bash|Edit|Write|MultiEdit|NotebookEdit` (`"command": "sh <skill dir>/scripts/guard-check-runs.sh"`).
 
 ## Reporting
 
