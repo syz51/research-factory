@@ -676,7 +676,7 @@ pub struct Delta {
 pub enum NotStored {
     /// `--no-store` was requested for a read-only run.
     Requested,
-    /// The run repeated the newest stored run (`run.path`), with this many
+    /// The run repeated a stored run (`run.path`), with this many
     /// differing info findings.
     Repeated { differing_info: usize },
 }
@@ -1192,69 +1192,152 @@ fn read_header(path: &Path) -> Result<RunHeader, String> {
     Err(format!("{}: empty check run", path.display()))
 }
 
-/// The newest stored live run and the number of info findings that differ
-/// from it, when this clean run repeats it: that run is clean too, dated the
-/// same day in the project's zone, git finds no difference between the two
-/// commits outside the state directory, the same checks (names, commands,
-/// exits, statuses and versions, in order) measured the same units, and
-/// their error and warning findings are equal. Such a run checks no new
-/// text, and storing it would leave a file that needs one more commit, and
-/// so one more check: a check of a merged head whose own run is committed
-/// is one.
+/// The stored live run this run repeats and the number of info findings that
+/// differ from it.
+///
+/// For a clean run (`dirty == Some(false)`), this scans backward past replayed
+/// and `dirty: true` runs to the newest stored clean live run: it repeats it
+/// when that run is clean too, dated the same day in the project's zone, git
+/// finds no difference between the two commits outside the state directory,
+/// the same checks (names, commands, exits, statuses, versions and uncommitted
+/// inputs, in order) measured the same units (including keys), and their error
+/// and warning findings are equal. When one or more `dirty: true` runs were
+/// stored after that clean run, the newest stored live run (skipping replays)
+/// must also match this clean run on local day, checks (same names, commands,
+/// exits, statuses, versions and uncommitted inputs, in order), and error and
+/// warning findings; otherwise `lab baseline set`, `lab brief`, and
+/// `lab evaluate` (`introduced`, `latest_run`, `version_changed`) would stay
+/// stuck on the diverging dirty run. Such a run checks no new text, and storing
+/// it would leave a file that needs one more commit, and so one more check: a
+/// check of a merged head whose own run is committed is one, even if a matching
+/// dirty run was committed in between.
+///
+/// For a dirty run (`dirty == Some(true)`), this checks only the newest stored
+/// live run (skipping replays): it repeats it when that run is also dirty on
+/// the same commit and same local day, the same checks measured the same units
+/// (ignoring `measure.keys`, which `store_run` strips from dirty runs), and
+/// their error and warning findings are equal. This avoids storing back-to-back
+/// identical dirty runs (such as `lab check --new-only` followed by
+/// `lab archive done` on an uncommitted worktree).
 ///
 /// Only info findings may differ, such as a checkout path that a checker
 /// prints; the stored run stays the record of that text. `lab baseline set`
 /// and `--new-only` read errors and warnings, which are equal. `lab evaluate`
-/// counts the same new units: the interval between the two runs has none, so
-/// it is left out, and the next interval starts from the same measures. The
-/// same day keeps every run on the same side of an adoption date. Any doubt,
-/// such as a commit git cannot compare, stores the run.
+/// counts the same new units: dirty runs do not form intervals, the interval
+/// between two identical clean runs has none so it is left out, and the next
+/// interval starts from the same measures. The same day keeps every run on the
+/// same side of an adoption date. Any doubt, such as a commit git cannot
+/// compare, stores the run.
 fn repeats(
     project: &Project,
     header: &RunHeader,
     ran: &Ran,
 ) -> Result<Option<(PathBuf, usize)>, String> {
-    let (Some(commit), Some(false)) = (header.commit.as_deref(), header.dirty) else {
+    let (Some(commit), Some(dirty)) = (header.commit.as_deref(), header.dirty) else {
         return Ok(None);
     };
-    // Headers only, so replays stored after the newest live run are not read
-    // in full.
-    let mut newest = None;
-    for path in run_paths(project)?.iter().rev() {
-        if !read_header(path)?.replayed {
-            newest = Run::read(path, false, true)?;
-            break;
+    let today = project.date_of(&header.at)?;
+    let same_checks = |a: &[CheckOutcome], b: &[CheckOutcome]| {
+        a.len() == b.len()
+            && a.iter().zip(b).all(|(a, b)| {
+                a.name == b.name
+                    && a.command == b.command
+                    && a.exit == b.exit
+                    && a.status == b.status
+                    && a.version == b.version
+                    && a.uncommitted_inputs == b.uncommitted_inputs
+            })
+    };
+    // Findings counted by fingerprint, one side positive and the other
+    // negative; any error or warning left over returns `None` so the run is stored.
+    let differing_info = |a: &[Item], b: &[Item]| {
+        let mut balance: BTreeMap<(&str, &str), (i64, Severity)> = BTreeMap::new();
+        for (items, sign) in [(a, 1), (b, -1)] {
+            for i in items {
+                let entry = balance
+                    .entry((&i.check, &i.fingerprint))
+                    .or_insert((0, i.finding.severity));
+                entry.0 += sign;
+            }
         }
+        let mut differing = 0;
+        for (n, severity) in balance.values() {
+            if *n != 0 {
+                if *severity != Severity::Info {
+                    return None;
+                }
+                differing += n.unsigned_abs() as usize;
+            }
+        }
+        Some(differing)
+    };
+    // Headers only, so replays (and, for a clean run, intervening dirty runs)
+    // stored after the candidate live run are not read in full.
+    let mut newest = None;
+    let mut seen_live = false;
+    for path in run_paths(project)?.iter().rev() {
+        let h = read_header(path)?;
+        if h.replayed {
+            continue;
+        }
+        if !dirty && h.dirty == Some(true) {
+            if !seen_live {
+                // `lab baseline set`, `lab brief`, and `lab evaluate`
+                // (`introduced`, `latest_run`, `version_changed`) read the
+                // newest stored live run even when it is dirty. Skip past
+                // intervening dirty runs only when that newest live run agrees
+                // with this clean run on day, checks, and error/warning findings.
+                if project.date_of(&h.at)? != today || !same_checks(&h.checks, &ran.outcomes) {
+                    return Ok(None);
+                }
+                let Some(live) = Run::read(path, false, false)? else {
+                    return Ok(None);
+                };
+                if differing_info(&ran.items, &live.items).is_none() {
+                    return Ok(None);
+                }
+                seen_live = true;
+            }
+            continue;
+        }
+        newest = Run::read(path, false, true)?;
+        break;
     }
     let Some(prev) = newest else {
         return Ok(None);
     };
-    let (Some(prev_commit), Some(false)) = (prev.header.commit.as_deref(), prev.header.dirty)
+    let (Some(prev_commit), Some(prev_dirty)) = (prev.header.commit.as_deref(), prev.header.dirty)
     else {
         return Ok(None);
     };
-    if project.date_of(&prev.header.at)? != project.date_of(&header.at)? {
+    if prev_dirty != dirty {
         return Ok(None);
     }
-    let same_check = |a: &CheckOutcome, b: &CheckOutcome| {
-        a.name == b.name
-            && a.command == b.command
-            && a.exit == b.exit
-            && a.status == b.status
-            && a.version == b.version
-            && a.uncommitted_inputs == b.uncommitted_inputs
+    if project.date_of(&prev.header.at)? != today {
+        return Ok(None);
+    }
+    let same_measures = if dirty {
+        // `store_run` strips `measure.keys` on dirty runs, so compare the
+        // stored measure fields without keys.
+        prev.measures.len() == ran.measures.len()
+            && prev.measures.iter().zip(&ran.measures).all(|(a, b)| {
+                a.schema == b.schema
+                    && a.check == b.check
+                    && a.measure.schema == b.measure.schema
+                    && a.measure.tool == b.measure.tool
+                    && a.measure.unit == b.measure.unit
+                    && a.measure.count == b.measure.count
+            })
+    } else {
+        prev.measures == ran.measures
     };
-    let same_checks = prev.header.checks.len() == ran.outcomes.len()
-        && prev
-            .header
-            .checks
-            .iter()
-            .zip(&ran.outcomes)
-            .all(|(a, b)| same_check(a, b));
-    if !same_checks || prev.measures != ran.measures {
+    if !same_checks(&prev.header.checks, &ran.outcomes) || !same_measures {
         return Ok(None);
     }
     if prev_commit != commit {
+        if dirty {
+            return Ok(None);
+        }
         let mut args = vec![
             "--no-optional-locks",
             "diff",
@@ -1275,26 +1358,9 @@ fn repeats(
             return Ok(None);
         }
     }
-    // Findings counted by fingerprint, one side positive and the other
-    // negative; any error or warning left over stores the run.
-    let mut balance: BTreeMap<(&str, &str), (i64, Severity)> = BTreeMap::new();
-    for (items, sign) in [(&ran.items, 1), (&prev.items, -1)] {
-        for i in items {
-            let entry = balance
-                .entry((&i.check, &i.fingerprint))
-                .or_insert((0, i.finding.severity));
-            entry.0 += sign;
-        }
-    }
-    let mut differing = 0;
-    for (n, severity) in balance.values() {
-        if *n != 0 {
-            if *severity != Severity::Info {
-                return Ok(None);
-            }
-            differing += n.unsigned_abs() as usize;
-        }
-    }
+    let Some(differing) = differing_info(&ran.items, &prev.items) else {
+        return Ok(None);
+    };
     Ok(Some((prev.path, differing)))
 }
 

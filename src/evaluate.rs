@@ -2989,6 +2989,71 @@ mod tests {
     }
 
     #[test]
+    fn interleaved_dirty_runs_leave_denominators_unchanged() {
+        // Interleaved dirty runs (with stripped measure.keys, duplicate runs on
+        // the same commit, and dirty runs on unrelated commits) never change
+        // `lab evaluate` interval denominators or verdicts, for both count-based
+        // and key-based clean measures.
+        let steps = three_and_three_steps(10, 3);
+        let sides =
+            |e: &Evaluation| [&e.before, &e.after].map(|s| (s.n, s.findings, s.new_units, s.rate));
+        for with_keys in [false, true] {
+            let mut clean = measured_runs(&steps);
+            if with_keys {
+                for run in &mut clean {
+                    let count = run.measures[0].measure.count;
+                    let keys: Vec<String> = (0..count).map(|k| format!("{k:016x}")).collect();
+                    run.measures[0].measure.keys = Some(keys);
+                }
+            }
+            let mut with_dirty = Vec::new();
+            for (i, run) in clean.iter().enumerate() {
+                let mut copy = run_with(&run.header.at, &[]);
+                copy.path = run.path.clone();
+                copy.header = RunHeader {
+                    schema: run.header.schema.clone(),
+                    at: run.header.at.clone(),
+                    commit: run.header.commit.clone(),
+                    dirty: run.header.dirty,
+                    replayed: run.header.replayed,
+                    checks: run.header.checks.clone(),
+                };
+                copy.items = run.items.clone();
+                copy.measures = run.measures.clone();
+                with_dirty.push(copy);
+
+                // Insert two back-to-back dirty runs after every clean run, with
+                // stripped measure.keys and inflated unit counts / extra findings.
+                for dup in 0..2 {
+                    let mut dirty = run_with(
+                        &format!("{}T0{}:00:00Z", &run.header.at[..10], dup + 1),
+                        &[("dirty.md:1", NEW, "extra dirty finding")],
+                    );
+                    dirty.path = format!("dirty-{i}-{dup}.jsonl").into();
+                    dirty.header.commit = run.header.commit.clone();
+                    dirty.header.dirty = Some(true);
+                    dirty.measures = vec![measure_item("citing-sentence", 9999 + i as u64, None)];
+                    with_dirty.push(dirty);
+                }
+            }
+            let without = eval_min(&clean, 3);
+            let with = eval_min(&with_dirty, 3);
+            assert_eq!(sides(&with), sides(&without), "with_keys={with_keys}");
+            assert_eq!(
+                sides(&without),
+                [
+                    (3, Some(30), Some(300), Some(0.1)),
+                    (3, Some(9), Some(300), Some(0.03))
+                ]
+            );
+            assert_eq!(
+                (with.verdict, with.p_lower, with.p_upper),
+                (without.verdict, without.p_lower, without.p_upper)
+            );
+        }
+    }
+
+    #[test]
     fn fewer_findings_per_new_sentence_after_adoption_is_improved() {
         let e = eval_min(&three_and_three(10, 0), 3);
         assert_eq!(
