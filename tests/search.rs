@@ -830,3 +830,124 @@ fn a_query_during_a_rebuild_exits_0_and_leaves_no_stray_file() {
     left.sort();
     assert_eq!(left, [".gitignore", "index.db", "lock"]);
 }
+
+#[test]
+fn a_limit_above_100_returns_all_passages_and_counts_more_accurately() {
+    let dir = fixture();
+    let d = dir.path();
+    for i in 0..130 {
+        write(
+            d,
+            &format!("docs/notes/c{i:03}.md"),
+            &format!("# Note {i}\n\nCapybara sighting {i}.\n"),
+        );
+    }
+    let shown = |text: &str| text.lines().filter(|l| l.contains("#L")).count();
+
+    for (limit, expected_hits, expected_more) in [
+        ("50", 50, 80),
+        ("100", 100, 30),
+        ("101", 101, 29),
+        ("130", 130, 0),
+        ("1000", 130, 0),
+    ] {
+        let report = json(d, &["--limit", limit, "capybara"]);
+        assert_eq!(report["state"], "hits", "limit {limit}");
+        assert_eq!(
+            report["hits"].as_array().unwrap().len(),
+            expected_hits,
+            "limit {limit}"
+        );
+        assert_eq!(report["more"], expected_more, "limit {limit}");
+
+        let text = search(d, &["--limit", limit, "capybara"]);
+        assert_eq!(shown(&text), expected_hits, "limit {limit}");
+        if expected_more > 0 {
+            assert!(
+                text.contains(&format!(
+                    "{expected_more} more hit(s): add a word, or pass --limit 130."
+                )),
+                "limit {limit}: {text}"
+            );
+        } else {
+            assert!(!text.contains("more hit(s)"), "limit {limit}: {text}");
+        }
+    }
+
+    // Trigram / substring retrieval also scales past 100 and counts `more`.
+    for (limit, expected_hits, expected_more) in
+        [("50", 50, 80), ("100", 100, 30), ("1000", 130, 0)]
+    {
+        let report = json(d, &["--limit", limit, "capyb"]);
+        assert_eq!(
+            report["hits"].as_array().unwrap().len(),
+            expected_hits,
+            "trigram limit {limit}"
+        );
+        assert_eq!(report["more"], expected_more, "trigram limit {limit}");
+    }
+}
+
+#[test]
+fn more_above_100_deduplicates_records_and_multiple_phrasings() {
+    let dir = fixture();
+    let d = dir.path();
+    // 110 files mention "ocelot tracks" (120 passages: the first 10 files have
+    // two matching sections). Files 10..110 and 20 extra files mention
+    // "serval prints" (120 passages, 100 overlapping -> 140 distinct passages).
+    for i in 0..110 {
+        let mut body = format!("# Record {i}\n\nOcelot tracks {i}.\n");
+        if i < 10 {
+            body.push_str(&format!("\n## Second\n\nMore ocelot tracks {i}.\n"));
+        } else {
+            body.push_str(&format!("Serval prints {i}.\n"));
+        }
+        write(d, &format!("docs/notes/r{i:03}.md"), &body);
+    }
+    for i in 0..20 {
+        write(
+            d,
+            &format!("docs/notes/s{i:03}.md"),
+            &format!("# Serval {i}\n\nServal prints extra {i}.\n"),
+        );
+    }
+
+    // `--records` counts remaining distinct records, never reporting `more` 0
+    // while records are left out.
+    for limit in ["50", "100"] {
+        let report = json(d, &["--records", "--limit", limit, "\"ocelot tracks\""]);
+        let got = report["hits"].as_array().unwrap().len();
+        let more = report["more"].as_u64().unwrap() as usize;
+        assert_eq!(
+            got + more,
+            110,
+            "records limit {limit}: got={got} more={more}"
+        );
+        assert!(more > 0, "records limit {limit}");
+    }
+    let all_records = json(d, &["--records", "--limit", "1000", "\"ocelot tracks\""]);
+    assert_eq!(all_records["hits"].as_array().unwrap().len(), 110);
+    assert_eq!(all_records["more"], 0);
+
+    // Two overlapping phrasings deduplicate their union above 100.
+    for (limit, expected_hits, expected_more) in [
+        ("50", 50, 90),
+        ("100", 100, 40),
+        ("101", 101, 39),
+        ("1000", 140, 0),
+    ] {
+        let report = json(
+            d,
+            &["--limit", limit, "\"ocelot tracks\"", "\"serval prints\""],
+        );
+        assert_eq!(
+            report["hits"].as_array().unwrap().len(),
+            expected_hits,
+            "multi-phrasing limit {limit}"
+        );
+        assert_eq!(
+            report["more"], expected_more,
+            "multi-phrasing limit {limit}"
+        );
+    }
+}
