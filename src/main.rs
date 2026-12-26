@@ -297,7 +297,10 @@ enum ArchiveCommand {
     },
     /// Print the next free id with this prefix, such as `H159` for `H`.
     Next {
-        prefix: String,
+        /// Id prefix, such as `H` or `D`. Required unless `--reset` is given
+        /// to clear all reserved series.
+        #[arg(required_unless_present = "reset")]
+        prefix: Option<String>,
         /// The new record's title: list records on the same topic on stderr.
         #[arg(long)]
         title: Option<String>,
@@ -311,6 +314,10 @@ enum ArchiveCommand {
         /// Only print the number; do not reserve it.
         #[arg(long)]
         peek: bool,
+        /// Clear stored reservations for PREFIX (or all prefixes when PREFIX is
+        /// omitted) without reserving a new number.
+        #[arg(long, conflicts_with_all = ["reserve", "peek", "width", "title"])]
+        reset: bool,
     },
     /// Give a record a new id: rename its file, change its `id` and title
     /// heading, the id lists of other records and the links to it.
@@ -596,7 +603,16 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 width,
                 reserve,
                 peek,
+                reset,
             } => {
+                if reset {
+                    return archive::reset_reservations(
+                        &project,
+                        cli.config.as_deref(),
+                        prefix.as_deref(),
+                    );
+                }
+                let prefix = prefix.expect("clap requires prefix unless --reset is set");
                 if let Some(title) = &title {
                     // stdout stays the id alone.
                     match search::similar::similar(&project, title, &[]) {
