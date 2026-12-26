@@ -1201,10 +1201,16 @@ fn read_header(path: &Path) -> Result<RunHeader, String> {
 /// finds no difference between the two commits outside the state directory,
 /// the same checks (names, commands, exits, statuses, versions and uncommitted
 /// inputs, in order) measured the same units (including keys), and their error
-/// and warning findings are equal. Such a run checks no new text, and storing
+/// and warning findings are equal. When one or more `dirty: true` runs were
+/// stored after that clean run, the newest stored live run (skipping replays)
+/// must also match this clean run on local day, checks (same names, commands,
+/// exits, statuses, versions and uncommitted inputs, in order), and error and
+/// warning findings; otherwise `lab baseline set`, `lab brief`, and
+/// `lab evaluate` (`introduced`, `latest_run`, `version_changed`) would stay
+/// stuck on the diverging dirty run. Such a run checks no new text, and storing
 /// it would leave a file that needs one more commit, and so one more check: a
-/// check of a merged head whose own run is committed is one, even if a dirty
-/// run was committed in between.
+/// check of a merged head whose own run is committed is one, even if a matching
+/// dirty run was committed in between.
 ///
 /// For a dirty run (`dirty == Some(true)`), this checks only the newest stored
 /// live run (skipping replays): it repeats it when that run is also dirty on
@@ -1230,12 +1236,68 @@ fn repeats(
     let (Some(commit), Some(dirty)) = (header.commit.as_deref(), header.dirty) else {
         return Ok(None);
     };
+    let today = project.date_of(&header.at)?;
+    let same_checks = |a: &[CheckOutcome], b: &[CheckOutcome]| {
+        a.len() == b.len()
+            && a.iter().zip(b).all(|(a, b)| {
+                a.name == b.name
+                    && a.command == b.command
+                    && a.exit == b.exit
+                    && a.status == b.status
+                    && a.version == b.version
+                    && a.uncommitted_inputs == b.uncommitted_inputs
+            })
+    };
+    // Findings counted by fingerprint, one side positive and the other
+    // negative; any error or warning left over returns `None` so the run is stored.
+    let differing_info = |a: &[Item], b: &[Item]| {
+        let mut balance: BTreeMap<(&str, &str), (i64, Severity)> = BTreeMap::new();
+        for (items, sign) in [(a, 1), (b, -1)] {
+            for i in items {
+                let entry = balance
+                    .entry((&i.check, &i.fingerprint))
+                    .or_insert((0, i.finding.severity));
+                entry.0 += sign;
+            }
+        }
+        let mut differing = 0;
+        for (n, severity) in balance.values() {
+            if *n != 0 {
+                if *severity != Severity::Info {
+                    return None;
+                }
+                differing += n.unsigned_abs() as usize;
+            }
+        }
+        Some(differing)
+    };
     // Headers only, so replays (and, for a clean run, intervening dirty runs)
     // stored after the candidate live run are not read in full.
     let mut newest = None;
+    let mut seen_live = false;
     for path in run_paths(project)?.iter().rev() {
         let h = read_header(path)?;
-        if h.replayed || (!dirty && h.dirty == Some(true)) {
+        if h.replayed {
+            continue;
+        }
+        if !dirty && h.dirty == Some(true) {
+            if !seen_live {
+                // `lab baseline set`, `lab brief`, and `lab evaluate`
+                // (`introduced`, `latest_run`, `version_changed`) read the
+                // newest stored live run even when it is dirty. Skip past
+                // intervening dirty runs only when that newest live run agrees
+                // with this clean run on day, checks, and error/warning findings.
+                if project.date_of(&h.at)? != today || !same_checks(&h.checks, &ran.outcomes) {
+                    return Ok(None);
+                }
+                let Some(live) = Run::read(path, false, false)? else {
+                    return Ok(None);
+                };
+                if differing_info(&ran.items, &live.items).is_none() {
+                    return Ok(None);
+                }
+                seen_live = true;
+            }
             continue;
         }
         newest = Run::read(path, false, true)?;
@@ -1251,24 +1313,9 @@ fn repeats(
     if prev_dirty != dirty {
         return Ok(None);
     }
-    if project.date_of(&prev.header.at)? != project.date_of(&header.at)? {
+    if project.date_of(&prev.header.at)? != today {
         return Ok(None);
     }
-    let same_check = |a: &CheckOutcome, b: &CheckOutcome| {
-        a.name == b.name
-            && a.command == b.command
-            && a.exit == b.exit
-            && a.status == b.status
-            && a.version == b.version
-            && a.uncommitted_inputs == b.uncommitted_inputs
-    };
-    let same_checks = prev.header.checks.len() == ran.outcomes.len()
-        && prev
-            .header
-            .checks
-            .iter()
-            .zip(&ran.outcomes)
-            .all(|(a, b)| same_check(a, b));
     let same_measures = if dirty {
         // `store_run` strips `measure.keys` on dirty runs, so compare the
         // stored measure fields without keys.
@@ -1284,7 +1331,7 @@ fn repeats(
     } else {
         prev.measures == ran.measures
     };
-    if !same_checks || !same_measures {
+    if !same_checks(&prev.header.checks, &ran.outcomes) || !same_measures {
         return Ok(None);
     }
     if prev_commit != commit {
@@ -1311,26 +1358,9 @@ fn repeats(
             return Ok(None);
         }
     }
-    // Findings counted by fingerprint, one side positive and the other
-    // negative; any error or warning left over stores the run.
-    let mut balance: BTreeMap<(&str, &str), (i64, Severity)> = BTreeMap::new();
-    for (items, sign) in [(&ran.items, 1), (&prev.items, -1)] {
-        for i in items {
-            let entry = balance
-                .entry((&i.check, &i.fingerprint))
-                .or_insert((0, i.finding.severity));
-            entry.0 += sign;
-        }
-    }
-    let mut differing = 0;
-    for (n, severity) in balance.values() {
-        if *n != 0 {
-            if *severity != Severity::Info {
-                return Ok(None);
-            }
-            differing += n.unsigned_abs() as usize;
-        }
-    }
+    let Some(differing) = differing_info(&ran.items, &prev.items) else {
+        return Ok(None);
+    };
     Ok(Some((prev.path, differing)))
 }
 

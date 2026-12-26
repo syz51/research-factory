@@ -587,16 +587,54 @@ fn dirty_runs_deduplicate_and_do_not_block_clean_repeats() {
     let (out, new) = check_stores(d, ceiling, &[]);
     assert_eq!((out.status.code(), new.len()), (Some(1), 1));
 
-    // 4. Revert checked text and commit the dirty runs so the newest stored run
-    // on HEAD has `dirty: true`, while checked text matches the earlier clean run.
+    // 4. Revert checked text and commit the dirty runs so the newest stored live
+    // run on HEAD is a diverging `dirty: true` run (1 error, exit 1, version 2.0),
+    // while clean HEAD matches the earlier clean run (0 errors, exit 0, version 1.0).
+    // `repeats()` MUST NOT skip storing here, or `lab baseline set`, `lab brief`,
+    // and `lab evaluate` would stay stuck on the stale dirty run.
     std::fs::write(d.join("doc.md"), "text\n").unwrap();
     std::fs::write(d.join("f.jsonl"), "").unwrap();
     std::fs::write(d.join("v.txt"), "1.0\n").unwrap();
     git(d, ceiling, &["add", ".research/lab/checks"]);
-    git(d, ceiling, &["commit", "-qm", "commit dirty runs"]);
+    git(
+        d,
+        ceiling,
+        &["commit", "-qm", "commit diverging dirty runs"],
+    );
 
-    // A subsequent clean run on the same text/day scans past the dirty runs to
-    // the clean run and prints `not stored`.
+    let (out, new) = check_stores(d, ceiling, &[]);
+    assert_eq!(
+        (out.status.code(), new.len()),
+        (Some(0), 1),
+        "{}{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    git(d, ceiling, &["add", ".research/lab/checks"]);
+    git(
+        d,
+        ceiling,
+        &[
+            "commit",
+            "-qm",
+            "commit clean run after diverging dirty runs",
+        ],
+    );
+
+    // 4b. Now commit a *matching* `dirty: true` run (same day, checks, version,
+    // and error/warning findings as the clean run, even though its measure keys
+    // were stripped and info findings differ): a subsequent clean run on the
+    // same text/day scans past the matching dirty run to the clean run and
+    // prints `not stored`.
+    std::fs::write(d.join("doc.md"), "uncommitted edit\n").unwrap();
+    std::fs::write(d.join("f.jsonl"), format!("{info}\n")).unwrap();
+    let (out, new) = check_stores(d, ceiling, &[]);
+    assert_eq!((out.status.code(), new.len()), (Some(0), 1));
+    std::fs::write(d.join("doc.md"), "text\n").unwrap();
+    std::fs::write(d.join("f.jsonl"), "").unwrap();
+    git(d, ceiling, &["add", ".research/lab/checks"]);
+    git(d, ceiling, &["commit", "-qm", "commit matching dirty run"]);
+
     let (out, new) = check_stores(d, ceiling, &[]);
     assert_eq!(
         out.status.code(),
@@ -607,6 +645,76 @@ fn dirty_runs_deduplicate_and_do_not_block_clean_repeats() {
     );
     assert!(new.is_empty(), "{new:?}");
     assert!(stdout(&out).contains("not stored"), "{}", stdout(&out));
+
+    // 4c. A committed dirty run that diverges only on warnings, check subset
+    // (`--only`), or local day still forces the clean run to be stored.
+    // Warning divergence:
+    std::fs::write(d.join("doc.md"), "uncommitted edit\n").unwrap();
+    std::fs::write(d.join("f.jsonl"), format!("{warn}\n")).unwrap();
+    let (out, new) = check_stores(d, ceiling, &[]);
+    assert_eq!((out.status.code(), new.len()), (Some(0), 1));
+    std::fs::write(d.join("doc.md"), "text\n").unwrap();
+    std::fs::write(d.join("f.jsonl"), "").unwrap();
+    git(d, ceiling, &["add", ".research/lab/checks"]);
+    git(d, ceiling, &["commit", "-qm", "commit warning dirty run"]);
+    let (out, new) = check_stores(d, ceiling, &[]);
+    assert_eq!((out.status.code(), new.len()), (Some(0), 1));
+    git(d, ceiling, &["add", ".research/lab/checks"]);
+    git(
+        d,
+        ceiling,
+        &["commit", "-qm", "commit clean run after warning dirty run"],
+    );
+
+    // Local-day divergence on the newest committed dirty run:
+    std::fs::write(d.join("doc.md"), "uncommitted edit\n").unwrap();
+    let (out, new) = check_stores(d, ceiling, &[]);
+    assert_eq!((out.status.code(), new.len()), (Some(0), 1));
+    let text = std::fs::read_to_string(&new[0]).unwrap();
+    let (hdr, rest) = text.split_once('\n').unwrap();
+    let mut val: serde_json::Value = serde_json::from_str(hdr).unwrap();
+    val["at"] = "2000-01-01T12:00:00Z".into();
+    std::fs::write(&new[0], format!("{val}\n{rest}")).unwrap();
+    std::fs::write(d.join("doc.md"), "text\n").unwrap();
+    git(d, ceiling, &["add", ".research/lab/checks"]);
+    git(d, ceiling, &["commit", "-qm", "commit old-day dirty run"]);
+    let (out, new) = check_stores(d, ceiling, &[]);
+    assert_eq!((out.status.code(), new.len()), (Some(0), 1));
+    git(d, ceiling, &["add", ".research/lab/checks"]);
+    git(
+        d,
+        ceiling,
+        &["commit", "-qm", "commit clean run after old-day dirty run"],
+    );
+
+    // Check-subset (`--only`) divergence: add a second check, store a clean full
+    // run, commit a dirty `--only claims` run, then verify a clean full run is stored.
+    let mut cfg = std::fs::read_to_string(d.join("research.toml")).unwrap();
+    cfg += "\n[[lab.checks]]\nname = \"extra\"\nrun = [\"sh\", \"-c\", \"exit 0\"]\n";
+    std::fs::write(d.join("research.toml"), cfg).unwrap();
+    git(d, ceiling, &["commit", "-qam", "add extra check"]);
+    let (out, new) = check_stores(d, ceiling, &[]);
+    assert_eq!((out.status.code(), new.len()), (Some(0), 1));
+    git(d, ceiling, &["add", ".research/lab/checks"]);
+    git(d, ceiling, &["commit", "-qm", "commit full clean run"]);
+    std::fs::write(d.join("doc.md"), "uncommitted edit\n").unwrap();
+    let (out, new) = check_stores(d, ceiling, &["--only", "claims"]);
+    assert_eq!((out.status.code(), new.len()), (Some(0), 1));
+    std::fs::write(d.join("doc.md"), "text\n").unwrap();
+    git(d, ceiling, &["add", ".research/lab/checks"]);
+    git(d, ceiling, &["commit", "-qm", "commit partial dirty run"]);
+    let (out, new) = check_stores(d, ceiling, &[]);
+    assert_eq!((out.status.code(), new.len()), (Some(0), 1));
+    git(d, ceiling, &["add", ".research/lab/checks"]);
+    git(
+        d,
+        ceiling,
+        &[
+            "commit",
+            "-qm",
+            "commit full clean run after partial dirty run",
+        ],
+    );
 
     // 5. Commit new text: a clean run is stored, and a subsequent dirty run is
     // stored (never deduplicated against the clean run or earlier dirty runs).
