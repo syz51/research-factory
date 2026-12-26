@@ -257,12 +257,21 @@ unsafe extern "C" fn split(
     }
 }
 
+fn failed(rc: c_int, what: &str) -> rusqlite::Error {
+    // rusqlite 0.44 panics in `ffi::Error::new(0)`; normalize `SQLITE_OK`
+    // (for example when `sqlite3_finalize` returns OK but `api` is null) to
+    // `SQLITE_ERROR`.
+    let code = if rc == ffi::SQLITE_OK {
+        ffi::SQLITE_ERROR
+    } else {
+        rc
+    };
+    rusqlite::Error::SqliteFailure(ffi::Error::new(code), Some(format!("{TOKENIZER}: {what}")))
+}
+
 /// Adds the tokenizer to a connection. Every connection that reads or writes
 /// `units_fts` needs it.
 pub fn register(conn: &Connection) -> rusqlite::Result<()> {
-    let failed = |rc: c_int, what: &str| {
-        rusqlite::Error::SqliteFailure(ffi::Error::new(rc), Some(format!("{TOKENIZER}: {what}")))
-    };
     // SAFETY: the calls follow "Extending FTS5" of the SQLite documentation:
     // `SELECT fts5(?1)` writes the connection's `fts5_api` to the bound
     // pointer, and `xCreateTokenizer` copies the three functions.
@@ -432,5 +441,26 @@ mod tests {
         // A message of three characters is not short.
         assert_eq!(word_count("好的。"), 2);
         assert_eq!(word_count("可以了"), 3);
+    }
+
+    #[test]
+    fn failed_maps_sqlite_ok_to_non_zero_error_code() {
+        let err = failed(ffi::SQLITE_OK, "FTS5 gave no API");
+        match err {
+            rusqlite::Error::SqliteFailure(e, Some(msg)) => {
+                assert_eq!(e.extended_code.get(), ffi::SQLITE_ERROR);
+                assert_eq!(msg, "lab_han: FTS5 gave no API");
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+
+        let busy = failed(ffi::SQLITE_BUSY, "busy");
+        match busy {
+            rusqlite::Error::SqliteFailure(e, Some(msg)) => {
+                assert_eq!(e.extended_code.get(), ffi::SQLITE_BUSY);
+                assert_eq!(msg, "lab_han: busy");
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
     }
 }
