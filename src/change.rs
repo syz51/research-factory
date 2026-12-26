@@ -229,11 +229,14 @@ pub fn compare<'r>(
     let mut classes = Classes::default();
     for n in new {
         // Text appended to a sealed file after the base is the change's own.
-        let in_sealed = n.files.iter().any(|f| {
-            sealed
-                .get(f)
-                .is_some_and(|&last| n.line.is_none_or(|l| l <= last))
-        });
+        // Seal-violation rules report that the change itself broke a seal, so
+        // they are never excused as findings in sealed text.
+        let in_sealed = !is_seal_violation(&n.item.finding)
+            && n.files.iter().any(|f| {
+                sealed
+                    .get(f)
+                    .is_some_and(|&last| n.line.is_none_or(|l| l <= last))
+            });
         let class = if in_sealed {
             &mut classes.sealed
         } else if n.inputs.iter().any(|f| missing.contains(f)) {
@@ -262,6 +265,18 @@ pub fn compare<'r>(
         new: classes,
         no_base,
     }))
+}
+
+/// Whether `f` reports a violation of a seal (`lab:sealed-edited`,
+/// `lab:sealed-missing`, `lab:status-reversed`), which is the change's own
+/// error when absent at the merge base rather than a pre-existing finding in
+/// sealed text.
+fn is_seal_violation(f: &Finding) -> bool {
+    f.tool == "lab"
+        && matches!(
+            f.rule.as_str(),
+            "sealed-edited" | "sealed-missing" | "status-reversed"
+        )
 }
 
 /// Whether `n` is a `lab:untracked-link` warning emitted for an untracked

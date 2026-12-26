@@ -1,6 +1,7 @@
 //! `lab archive done`, the one gate for "this record is complete", and the
 //! read-only views `lab archive log` and `lab archive index --print`.
 
+use std::collections::HashSet;
 use std::process::ExitCode;
 
 use super::rules::{Problem, invalid_problem};
@@ -173,14 +174,32 @@ struct Line {
     fix: String,
 }
 
-fn line(tool: &str, rule: &str, severity: Severity, text: String) -> Line {
-    let (stage, fix) = match fix(rule).filter(|_| tool == "lab") {
+/// A finding outside the baseline that is not listed in full: counted per
+/// severity, while its errors still stop `lab archive done` at their stage.
+struct Other {
+    stage: Stage,
+    severity: Severity,
+}
+
+struct Findings {
+    /// Findings listed in full (with `  fix: ...`), by stage.
+    shown: Vec<Line>,
+    /// Other findings outside the baseline, counted per severity.
+    other: Vec<Other>,
+}
+
+fn stage_and_fix(tool: &str, rule: &str) -> (Stage, String) {
+    match fix(rule).filter(|_| tool == "lab") {
         Some((stage, fix)) => (stage, fix.to_string()),
         None => (
             Stage::Sources,
             format!("correct what the message names, then run `{tool}` again"),
         ),
-    };
+    }
+}
+
+fn line(tool: &str, rule: &str, severity: Severity, text: String) -> Line {
+    let (stage, fix) = stage_and_fix(tool, rule);
     Line {
         stage,
         error: severity == Severity::Error,
@@ -189,23 +208,38 @@ fn line(tool: &str, rule: &str, severity: Severity, text: String) -> Line {
     }
 }
 
-/// The findings that are not in the baseline, from the configured checks, or
-/// from the archive rules alone when no check is configured.
-fn findings(project: &Project, spec: &Spec) -> Result<Vec<Line>, String> {
+/// The findings that are not in the baseline, from the configured checks
+/// (split into the change's own and the rest via the change gate), or from the
+/// archive rules alone when no check is configured.
+fn findings(project: &Project, spec: &Spec) -> Result<Findings, String> {
     if project.lab.checks.is_empty() {
         println!(
             "No [[lab.checks]] are configured: only the archive rules run, without a baseline."
         );
-        return Ok(super::problems(project, spec)?
-            .iter()
-            .map(|p| line("lab", p.rule, p.severity, p.text()))
-            .collect());
+        return Ok(Findings {
+            shown: super::problems(project, spec)?
+                .iter()
+                .map(|p| line("lab", p.rule, p.severity, p.text()))
+                .collect(),
+            other: Vec::new(),
+        });
     }
-    let report = crate::check::run(project, &[])?;
-    let mut lines = Vec::new();
+    // The merge base's run for the change gate is made while the work tree's is.
+    let (report, base) = std::thread::scope(|s| {
+        let base = s.spawn(|| crate::change::base(project, &[]));
+        let report = crate::check::run(project, &[]);
+        let base = base.join().unwrap_or_else(|p| std::panic::resume_unwind(p));
+        (report, base)
+    });
+    let report = report?;
+    let outcome = crate::change::compare(project, &[], &report.run, &report.delta, base)?;
+
+    let mut shown = Vec::new();
+    let mut failed_checks = HashSet::new();
     for c in &report.run.header.checks {
         if !c.ran() {
-            lines.push(Line {
+            failed_checks.insert(c.name.as_str());
+            shown.push(Line {
                 stage: Stage::Sources,
                 error: true,
                 text: format!("error check `{}` did not run ({})", c.name, c.status),
@@ -216,6 +250,34 @@ fn findings(project: &Project, spec: &Spec) -> Result<Vec<Line>, String> {
             });
         }
     }
+
+    // `None` when the change gate could not compare against a base: print every
+    // finding outside the baseline in full, with the reason.
+    let own: Option<HashSet<*const crate::check::Item>> = match &outcome {
+        crate::change::Outcome::Skipped(why) => {
+            println!("No change check: {why}. Showing every finding outside the baseline.");
+            None
+        }
+        crate::change::Outcome::Unchanged { .. } => Some(HashSet::new()),
+        crate::change::Outcome::Compared(c) => {
+            for name in &c.no_base {
+                println!(
+                    "Check `{name}` did not run to completion at the merge base: each of its \
+                     findings counts as new."
+                );
+            }
+            Some(
+                c.new
+                    .gated
+                    .iter()
+                    .chain(&c.new.untracked_link)
+                    .map(|n| n.item as *const crate::check::Item)
+                    .collect(),
+            )
+        }
+    };
+
+    let mut other = Vec::new();
     for i in &report.run.items {
         // Without a baseline for its check, every finding counts as new.
         let new = report
@@ -223,8 +285,15 @@ fn findings(project: &Project, spec: &Spec) -> Result<Vec<Line>, String> {
             .get(&i.check)
             .and_then(Option::as_ref)
             .is_none_or(|d| d.new.contains(&i.fingerprint));
-        if new {
-            let f = &i.finding;
+        if !new {
+            continue;
+        }
+        let f = &i.finding;
+        let list_in_full = failed_checks.contains(i.check.as_str())
+            || own
+                .as_ref()
+                .is_none_or(|set| set.contains(&(i as *const crate::check::Item)));
+        if list_in_full {
             let text = format!(
                 "{} {} {} — {}",
                 f.severity.as_str(),
@@ -232,10 +301,39 @@ fn findings(project: &Project, spec: &Spec) -> Result<Vec<Line>, String> {
                 f.subject,
                 f.message
             );
-            lines.push(line(&f.tool, &f.rule, f.severity, text));
+            shown.push(line(&f.tool, &f.rule, f.severity, text));
+        } else {
+            let (stage, _) = stage_and_fix(&f.tool, &f.rule);
+            other.push(Other {
+                stage,
+                severity: f.severity,
+            });
         }
     }
-    Ok(lines)
+    Ok(Findings { shown, other })
+}
+
+/// Prints the counts of other findings outside the baseline, one count per
+/// severity, with the command that lists them.
+fn print_other(other: &[Other]) {
+    if other.is_empty() {
+        return;
+    }
+    let counts: Vec<String> = [
+        (Severity::Error, "error"),
+        (Severity::Warn, "warn"),
+        (Severity::Info, "info"),
+    ]
+    .into_iter()
+    .filter_map(|(sev, label)| {
+        let n = other.iter().filter(|o| o.severity == sev).count();
+        (n > 0).then(|| format!("{n} {label}"))
+    })
+    .collect();
+    println!(
+        "Other findings outside the baseline: {} (list with `lab check --verbose`).",
+        counts.join(", ")
+    );
 }
 
 /// Checks the front matter and writes the index files, or names where the
@@ -283,24 +381,35 @@ pub fn done(project: &Project) -> Result<ExitCode, String> {
             return stop("written", "Correct the search index error above");
         }
     }
-    let lines = findings(project, &spec)?;
+    let findings = findings(project, &spec)?;
     for stage in Stage::ALL {
-        let here: Vec<&Line> = lines.iter().filter(|l| l.stage == stage).collect();
+        let here: Vec<&Line> = findings.shown.iter().filter(|l| l.stage == stage).collect();
         for l in &here {
             println!("{}", l.text);
             println!("  fix: {}", l.fix);
         }
-        let errors = here.iter().filter(|l| l.error).count();
-        if errors > 0 {
-            return stop(
-                stage.name(),
-                &format!("Fix the {errors} new error(s) above"),
-            );
+        let own_errors = here.iter().filter(|l| l.error).count();
+        let other_errors = findings
+            .other
+            .iter()
+            .filter(|o| o.stage == stage && o.severity == Severity::Error)
+            .count();
+        if own_errors + other_errors > 0 {
+            print_other(&findings.other);
+            let msg = match (own_errors, other_errors) {
+                (n, 0) => format!("Fix the {n} new error(s) above"),
+                (0, m) => format!("Fix the {m} error(s) outside this change"),
+                (n, m) => {
+                    format!("Fix the {n} new error(s) above and {m} error(s) outside this change")
+                }
+            };
+            return stop(stage.name(), &msg);
         }
     }
+    print_other(&findings.other);
     println!(
         "done: links resolve, task named and known, sources cited, sealed{}",
-        if lines.is_empty() {
+        if findings.shown.is_empty() && findings.other.is_empty() {
             "."
         } else {
             "; the lines above are not errors."
