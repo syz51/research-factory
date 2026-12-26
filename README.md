@@ -10,7 +10,7 @@ This repository holds the shared contracts, the `lab` CLI that ties the tools to
 | [`claimcheck`](https://github.com/syz51/claimcheck) | Checks a document's claims against cited sources: quotations, numbers, inspection depth, uncited claims, and reference lists |
 | [`prov`](https://github.com/syz51/prov) | Provenance: content-hash manifests, duplicate detection, run records, rerun diffs, and lineage back to inputs |
 | [`ireval`](https://github.com/syz51/ireval) | Retrieval evaluation with `trec_eval`-compatible metrics and paired significance tests corrected for multiple comparisons |
-| [`agentprof`](https://github.com/syz51/agentprof) | Profiles Claude Code, Codex, and T3 agent sessions: tokens, cost, time, failures, and wasteful or risky patterns |
+| [`agentprof`](https://github.com/syz51/agentprof) | Profiles Antigravity, Orca, T3, Claude Code, and Codex agent sessions: tokens, cost, time, failures, and wasteful or risky patterns |
 | `lab` (here) | Runs every checker, keeps findings, turns recurring problems into lessons, briefs each new session, and indexes, seals, searches, and checks the research archive |
 
 The tools agree on three formats in [docs/interfaces.md](docs/interfaces.md): one `research.toml` per project, findings as `rf.finding/1` JSON Lines, and the reference registry as `rf.reference/1` JSON Lines. None of them links another's code.
@@ -101,7 +101,7 @@ Full flags, evaluation statistics, replay, worktree, archive, and search semanti
   - [docs/archive-design.md](docs/archive-design.md) — design of the archive, board split, and retrieval pipeline
   - [docs/state-machines.md](docs/state-machines.md) — state machines across the research pipeline
 - **Agent skill & experiments:**
-  - [skill/research-factory/SKILL.md](skill/research-factory/SKILL.md) — agent skill applying this workflow in Claude Code or Codex
+  - [skill/research-factory/SKILL.md](skill/research-factory/SKILL.md) — portable agent skill applying this workflow across Antigravity (including Orca and T3), Claude Code, and Codex
   - [docs/experiments/e4-delivery/README.md](docs/experiments/e4-delivery/README.md), [e4b-grep-hard](docs/experiments/e4b-grep-hard/README.md), [e4c-powered](docs/experiments/e4c-powered/README.md) — archive search delivery experiments
 
 ## Develop
