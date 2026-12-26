@@ -525,6 +525,263 @@ fn sessions_index_what_the_person_typed() {
 }
 
 #[test]
+fn sessions_index_antigravity_orca_t3_and_turn_items_without_boilerplate() {
+    let dir = fixture();
+    let d = dir.path();
+
+    // 1. Orca transcript under a path containing spaces (plain Antigravity USER_INPUT).
+    let orca_dir = d.join(
+        "Library/Application Support/orca/agy-sessions/h1/brain/conv-orca/.system_generated/logs",
+    );
+    let orca_path = orca_dir.join("transcript.jsonl");
+    write(
+        d,
+        "Library/Application Support/orca/agy-sessions/h1/brain/conv-orca/.system_generated/logs/transcript.jsonl",
+        &[
+            serde_json::json!({
+                "step_index": 0,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "content": "<USER_REQUEST>\nAudit the cassowary Orca retrieval benchmarks.\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-12-26T12:00:00+09:00.\n</ADDITIONAL_METADATA>\n<USER_SETTINGS_CHANGE>\nThe user changed setting `Model Selection`.\n</USER_SETTINGS_CHANGE>"
+            })
+            .to_string(),
+            serde_json::json!({
+                "step_index": 1,
+                "source": "SYSTEM",
+                "type": "SYSTEM_MESSAGE",
+                "content": "The following is a <SYSTEM_MESSAGE> cassowary system note"
+            })
+            .to_string(),
+            serde_json::json!({
+                "step_index": 2,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "content": "<USER_REQUEST>\nok thanks\n</USER_REQUEST>"
+            })
+            .to_string(),
+        ]
+        .join("\n"),
+    );
+
+    // 2. T3 Antigravity transcript with truncated <t3_code_instructions> + sibling transcript_full.jsonl.
+    let t3_dir = d.join("t3/brain/conv-t3/.system_generated/logs");
+    let t3_path = t3_dir.join("transcript.jsonl");
+    write(
+        d,
+        "t3/brain/conv-t3/.system_generated/logs/transcript.jsonl",
+        &[
+            serde_json::json!({
+                "step_index": 0,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "content": "<USER_REQUEST>\n<t3_code_instructions>\n## T3 Code interaction mode: Default (t3boilerplatemarker)...",
+                "truncated_fields": ["content"]
+            })
+            .to_string(),
+            serde_json::json!({
+                "step_index": 1,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "content": "<USER_REQUEST>\n<t3_code_instructions>\n## T3 Code...",
+                "truncated_fields": ["content"]
+            })
+            .to_string(),
+        ]
+        .join("\n"),
+    );
+    write(
+        d,
+        "t3/brain/conv-t3/.system_generated/logs/transcript_full.jsonl",
+        &[
+            serde_json::json!({
+                "step_index": 0,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "content": "<USER_REQUEST>\n<t3_code_instructions>\n## T3 Code interaction mode: Default (t3boilerplatemarker)\n</t3_code_instructions>\n\n<user_request>\nExplain why bandicoot restatement recall improved.\n</user_request><runtime_info>In case you're asked: you are running in T3 Code (runtimetagmarker).</runtime_info>\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nlocal time\n</ADDITIONAL_METADATA>"
+            })
+            .to_string(),
+            serde_json::json!({
+                "step_index": 1,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "content": "<USER_REQUEST>\n<t3_code_instructions>\n## T3 Code interaction mode: Default\n</t3_code_instructions>\n\n<user_request>\n[T3 Code: scheduled task \"sched-1\" sent this prompt, not the user typing in this chat.]\n\nWeekly recheck for scheduledpromptmarker.\n</user_request>\n</USER_REQUEST>"
+            })
+            .to_string(),
+        ]
+        .join("\n"),
+    );
+
+    // 3. Rotated Antigravity session in T3 statev2.sqlite (`status = "turn-items"`).
+    let db_path = d.join("statev2.sqlite");
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE orchestration_v2_projection_turn_items (
+                turn_item_id TEXT PRIMARY KEY,
+                thread_id TEXT NOT NULL,
+                ordinal INTEGER NOT NULL,
+                type TEXT NOT NULL,
+                status TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                payload_json TEXT NOT NULL
+            );",
+        )
+        .unwrap();
+        for (id, tid, ord, kind, payload) in [
+            (
+                "ti-1",
+                "thread-rotated-1",
+                1,
+                "user_message",
+                serde_json::json!({"createdBy": "user", "text": "Investigate the kakapo citation graph."}),
+            ),
+            (
+                "ti-2",
+                "thread-rotated-1",
+                2,
+                "assistant_message",
+                serde_json::json!({"text": "assistantreplymarker"}),
+            ),
+            (
+                "ti-3",
+                "thread-rotated-1",
+                3,
+                "user_message",
+                serde_json::json!({"createdBy": "user", "idleCompaction": {"reason": "idle"}, "text": "compactednotemarker"}),
+            ),
+        ] {
+            conn.execute(
+                "INSERT INTO orchestration_v2_projection_turn_items \
+                 (turn_item_id, thread_id, ordinal, type, status, updated_at, payload_json) \
+                 VALUES (?1, ?2, ?3, ?4, 'completed', '2026-12-01T00:00:00Z', ?5)",
+                rusqlite::params![id, tid, ord, kind, payload.to_string()],
+            )
+            .unwrap();
+        }
+    }
+
+    let sessions = [
+        serde_json::json!({
+            "source": "antigravity",
+            "id": "conv-orca",
+            "role": "main",
+            "client": "orca",
+            "title": "Orca review",
+            "start": "2026-12-26T12:00:00Z",
+            "transcript": {"path": orca_path.to_string_lossy(), "status": "present"}
+        }),
+        serde_json::json!({
+            "source": "antigravity",
+            "id": "conv-t3",
+            "role": "main",
+            "client": "antigravity-acp",
+            "title": "T3 restatement",
+            "start": "2026-12-20T10:00:00Z",
+            "transcript": {"path": t3_path.to_string_lossy(), "status": "present"}
+        }),
+        serde_json::json!({
+            "source": "antigravity",
+            "id": "conv-rotated",
+            "role": "main",
+            "client": "antigravity-acp",
+            "t3_thread_id": "thread-rotated-1",
+            "title": "Rotated thread",
+            "start": "2026-12-01T09:00:00Z",
+            "transcript": {"path": db_path.to_string_lossy(), "status": "turn-items"}
+        }),
+        serde_json::json!({
+            "source": "antigravity",
+            "id": "conv-sub",
+            "role": "subagent",
+            "t3_thread_id": "thread-rotated-1",
+            "transcript": {"path": db_path.to_string_lossy(), "status": "turn-items"}
+        }),
+    ];
+    write(
+        d,
+        ".research/sessions.jsonl",
+        &(sessions
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n"),
+    );
+    write(
+        d,
+        "research.toml",
+        &CONFIG.replace(
+            "[lab.archive]",
+            "[lab]\nagent_sessions = \".research/sessions.jsonl\"\n\n[lab.archive]",
+        ),
+    );
+
+    // Default scopes stay on request only (DR044): sessions are NOT searched without `--in sessions`.
+    assert_eq!(json(d, &["cassowary"])["state"], "zero");
+    assert_eq!(json(d, &["bandicoot"])["state"], "zero");
+    assert_eq!(json(d, &["kakapo"])["state"], "zero");
+
+    // Orca transcript (path with spaces) hits cleanly.
+    let orca_report = json(d, &["--in", "sessions", "cassowary"]);
+    let orca_hit = &hits(&orca_report)[0];
+    assert_eq!(orca_hit["scope"], "sessions");
+    assert_eq!(orca_hit["path"], "session:antigravity:conv-orca");
+    assert!(
+        orca_hit["anchor"]
+            .as_str()
+            .unwrap()
+            .ends_with("transcript.jsonl#L1"),
+        "{orca_hit}"
+    );
+
+    // T3 truncated transcript falls back to transcript_full.jsonl and strips wrappers.
+    let t3_report = json(d, &["--in", "sessions", "bandicoot"]);
+    let t3_hit = &hits(&t3_report)[0];
+    assert_eq!(t3_hit["path"], "session:antigravity:conv-t3");
+    assert!(
+        t3_hit["anchor"]
+            .as_str()
+            .unwrap()
+            .ends_with("transcript.jsonl#L1"),
+        "{t3_hit}"
+    );
+
+    // Rotated turn-items session hits from statev2.sqlite with thread-scoped anchor.
+    let rot_report = json(d, &["--in", "sessions", "kakapo"]);
+    let rot_hit = &hits(&rot_report)[0];
+    assert_eq!(rot_hit["path"], "session:antigravity:conv-rotated");
+    assert!(
+        rot_hit["anchor"]
+            .as_str()
+            .unwrap()
+            .ends_with("statev2.sqlite::thread:thread-rotated-1#L1"),
+        "{rot_hit}"
+    );
+
+    // Boilerplate, runtime_info, scheduled tasks, assistant replies, and compaction never index.
+    for leak in [
+        "t3boilerplatemarker",
+        "runtimetagmarker",
+        "scheduledpromptmarker",
+        "assistantreplymarker",
+        "compactednotemarker",
+    ] {
+        assert_eq!(
+            json(d, &["--in", "sessions", leak])["state"],
+            "zero",
+            "{leak} leaked into sessions index"
+        );
+    }
+
+    // Per-rule left-out counts are reported on `--rebuild`.
+    let out = stdout(&lab(d, &["search", "--in", "sessions", "--rebuild"]));
+    assert!(
+        out.contains("Session messages left out by rule: brief 1, compaction 1, short 1."),
+        "{out}"
+    );
+}
+
+#[test]
 fn cards_without_a_registry_are_searched_and_their_faults_reported() {
     let dir = fixture();
     let d = dir.path();
