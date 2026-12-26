@@ -69,6 +69,11 @@ enum Command {
         /// git worktree with today's checkers, for `lab evaluate` (repeatable).
         #[arg(long = "at", value_name = "COMMIT")]
         at: Vec<String>,
+        /// Run checks and print findings without storing a run under `<state_dir>/lab/checks/`.
+        /// Intended for read-only verification in shared checkouts; store runs before committing
+        /// or opening a PR.
+        #[arg(long, conflicts_with = "at")]
+        no_store: bool,
         /// Print every finding, not only the summary.
         #[arg(long)]
         verbose: bool,
@@ -448,14 +453,16 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             only,
             new_only: _,
             at,
+            no_store: _,
             verbose,
         } if !at.is_empty() => replay(&project, &only, &at, verbose),
         Command::Check {
             only,
             new_only,
             at: _,
+            no_store,
             verbose,
-        } => check(&project, &only, new_only, verbose),
+        } => check(&project, &only, new_only, no_store, verbose),
         Command::Baseline(cmd) => baseline(&project, cmd),
         Command::Brief { tags } => {
             let lessons = lessons::load(&project.lessons_dir())?;
@@ -867,6 +874,7 @@ fn check(
     project: &Project,
     only: &[String],
     new_only: bool,
+    no_store: bool,
     verbose: bool,
 ) -> Result<ExitCode, String> {
     let specs = check::select(project, only)?;
@@ -874,7 +882,7 @@ fn check(
     // The merge base's run for `--new-only` is made while the work tree's is.
     let (report, base) = std::thread::scope(|s| {
         let base = new_only.then(|| s.spawn(|| change::base(project, only)));
-        let report = check::run_selected(project, &specs);
+        let report = check::run_selected(project, &specs, !no_store);
         let base = base.map(|b| b.join().unwrap_or_else(|p| std::panic::resume_unwind(p)));
         (report, base)
     });
@@ -980,15 +988,16 @@ fn check(
     }
     match report.not_stored {
         None => println!("stored {}", run.path.display()),
-        Some(differing) => {
+        Some(check::NotStored::Requested) => println!("not stored: --no-store"),
+        Some(check::NotStored::Repeated { differing_info }) => {
             println!(
                 "not stored: the newest stored run {} checked the same text with the same checks \
                  and measures",
                 run.path.display()
             );
-            if differing > 0 {
+            if differing_info > 0 {
                 println!(
-                    "{differing} info finding(s) differ from that run, such as a checkout path; \
+                    "{differing_info} info finding(s) differ from that run, such as a checkout path; \
                      it stays the record of this text"
                 );
             }

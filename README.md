@@ -62,7 +62,7 @@ Full flags, evaluation statistics, replay, worktree, archive, and search semanti
 | Command | Summary |
 | --- | --- |
 | `lab init [--name NAME]` | Create `research.toml` and `lessons/README.md` without overwriting |
-| `lab check [--only] [--new-only] [--at COMMIT] [--verbose]` | Run checkers, store findings/measures/versions, gate new errors, or replay past commits |
+| `lab check [--only] [--new-only] [--no-store] [--at COMMIT] [--verbose]` | Run checkers, store findings/measures/versions (or skip storing with `--no-store`), gate new errors, or replay past commits |
 | `lab baseline set --note WHY` / `show` | Accept the latest completed check run as the `--new-only` baseline |
 | `lab brief [--tag TAG]` | Print adopted lesson rules, latest check results, loop verdicts, candidates, and archive entry points |
 | `lab retro [accept\|reject\|dismiss\|retire\|seed]` | Find uncovered recurring finding rules and missed search queries; draft lessons or update aliases |

@@ -137,7 +137,10 @@ pub fn render(
             "Commit each run that `lab check` stores, with the text it checked. To check a head \
              whose run is committed, such as after a merge, run `lab check --new-only` again: \
              it stores no run that repeats the newest one for the same text and checkers, and \
-             says `not stored`.\n",
+             says `not stored`. For read-only verification in a shared main checkout without \
+             writing a run file, pass `--no-store` (`lab check --no-store` or `lab check \
+             --new-only --no-store`); still store and commit runs before committing changes or \
+             opening a PR.\n",
         );
     }
 
@@ -749,8 +752,10 @@ mod tests {
             text.contains("such as after a merge, run `lab check --new-only` again"),
             "{text}"
         );
+        assert!(text.contains("--no-store"), "{text}");
         let none = render("demo", "2026-11-07", &utc, &[], &runs, &[], &[], 0, None);
         assert!(!none.contains("Commit each run"), "{none}");
+        assert!(!none.contains("--no-store"), "{none}");
     }
 
     #[test]
