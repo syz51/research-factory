@@ -31,17 +31,31 @@ case "$schema" in
 esac
 
 kind=$(field '.kind')
-id=$(field '.id')
+id=$(field '.id // ""')
+[ -n "$id" ] || { echo "board-notify: signal has no id" >&2; exit 2; }
 title=$(field '.title')
 project=$(field '.project')
 ref=$(field '.ref // ""')
+
+errors=$(mktemp)
+trap 'rm -f "$errors"' EXIT
+
+note_and_exit() {
+    target="$1"
+    note=$(printf '%s' "$signal" | jq -r '
+        (if .reopened then "came back after going away"
+         elif .repeat then "changed"
+         else "sent again" end) as $what
+        | "lab loop (\(.project)): \(.id) \($what): \(.detail // "")" | .[0:500]')
+    board note --kind finding "$target" "$note" >/dev/null
+    printf '%s\n' "$target"
+    exit 0
+}
 
 # A signal filed before (a repeat, or one that went away and came back): add
 # to that task while it is open. A done, dropped or deleted task gets a new one.
 previous=""
 if [ -n "$ref" ]; then
-    errors=$(mktemp)
-    trap 'rm -f "$errors"' EXIT
     if shown=$(board show --json "$ref" 2>"$errors"); then
         status=$(printf '%s' "$shown" | jq -r '.task.status // empty')
     elif grep -q not_found "$errors"; then
@@ -53,15 +67,44 @@ if [ -n "$ref" ]; then
     case "$status" in
         done|dropped|gone) previous="$ref ($status)" ;;
         "") echo "board-notify: no status for $ref in: $shown" >&2; exit 1 ;;
-        *)
-            note=$(printf '%s' "$signal" | jq -r '
-                (if .reopened then "came back after going away" else "changed" end) as $what
-                | "lab loop (\(.project)): \(.id) \($what): \(.detail // "")" | .[0:500]')
-            board note --kind finding "$ref" "$note" >/dev/null
-            printf '%s\n' "$ref"
-            exit 0 ;;
+        *) note_and_exit "$ref" ;;
     esac
 fi
+
+# Before filing a new task, look for an open task on this board whose body
+# starts with "Signal `<id>`", in case an earlier run filed one and crashed or
+# timed out before saving its ref.
+signal_prefix=$(printf 'Signal `%s`' "$id")
+after=""
+while :; do
+    if [ -n "$after" ]; then
+        page=$(board ls --json --board "$board_slug" --open --fields id,status,body --limit 1000 --after "$after" 2>"$errors") || {
+            echo "board-notify: board ls failed: $(cat "$errors")" >&2
+            exit 1
+        }
+    else
+        page=$(board ls --json --board "$board_slug" --open --fields id,status,body --limit 1000 2>"$errors") || {
+            echo "board-notify: board ls failed: $(cat "$errors")" >&2
+            exit 1
+        }
+    fi
+    existing=$(printf '%s' "$page" | jq -r --arg pre "$signal_prefix" '
+        [
+            .[]
+            | select((.status // "open") as $s | $s != "done" and $s != "dropped")
+            | select((.body // "") | startswith($pre))
+            | .id
+        ][0] // empty
+    ')
+    if [ -n "$existing" ]; then
+        note_and_exit "$existing"
+    fi
+    count=$(printf '%s' "$page" | jq 'length')
+    [ "$count" -eq 1000 ] || break
+    next_after=$(printf '%s' "$page" | jq -r '.[-1].id // empty')
+    [ -n "$next_after" ] && [ "$next_after" != "$after" ] || break
+    after="$next_after"
+done
 
 lesson=$(field '.lesson // ""')
 case "$kind" in
