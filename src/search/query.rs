@@ -12,7 +12,8 @@ use super::refs::{normal_arxiv, normal_doi};
 use super::thesaurus::Entry;
 use super::{Class, Context, Scope, graph, han};
 
-/// Candidates taken from each retrieval of one phrasing.
+/// Minimum candidates taken from each retrieval of one phrasing, so a small
+/// `--limit` keeps a stable normalisation scale across phrasings.
 const CANDIDATES: usize = 100;
 /// A query keeps its first this many terms; the match mask of a candidate has
 /// one bit per term.
@@ -397,6 +398,14 @@ fn id_list(ids: impl Iterator<Item = i64>) -> String {
     ids.map(|i| i.to_string()).collect::<Vec<_>>().join(",")
 }
 
+/// What one phrasing retrieved, plus all matching unit ids (or file ids with
+/// `opts.records`) from any retrieval that reached the candidate cap.
+struct Retrieved {
+    candidates: Vec<Candidate>,
+    unknown: Vec<usize>,
+    overflow: HashSet<i64>,
+}
+
 /// The units one phrasing retrieves, best first, and the terms that no unit
 /// holds, neither as a word nor as part of one.
 fn retrieve(
@@ -407,7 +416,9 @@ fn retrieve(
     opts: &Options,
     scopes: Option<&str>,
     allowed: Option<&HashSet<i64>>,
-) -> Result<(Vec<Candidate>, Vec<usize>), Fault> {
+) -> Result<Retrieved, Fault> {
+    let cap = CANDIDATES.max(opts.limit);
+    let cap_sql = i64::try_from(cap).unwrap_or(i64::MAX);
     let statuses = opts.statuses;
     // The status and scope filters are part of each retrieval, so that they
     // apply before the cut to the best candidates.
@@ -463,7 +474,7 @@ fn retrieve(
     // Words: the units with every known term, then those with any.
     let ranked = format!(
         "SELECT rowid, rank FROM units_fts WHERE units_fts MATCH ?1 \
-         AND rank MATCH 'bm25({WEIGHTS})'{} ORDER BY rank LIMIT {CANDIDATES}",
+         AND rank MATCH 'bm25({WEIGHTS})'{} ORDER BY rank LIMIT ?2",
         filter("rowid")
     );
     let mut lexical = conn.prepare(&ranked)?;
@@ -471,14 +482,42 @@ fn retrieve(
     if known.len() > 1 {
         joins.insert(0, " AND ");
     }
+    let mut words_capped = false;
     for join in joins.into_iter().filter(|_| !known.is_empty()) {
-        let rows = lexical.query_map([known.join(join)], |r| {
+        let mut count = 0usize;
+        let rows = lexical.query_map(params![known.join(join), cap_sql], |r| {
             Ok((r.get::<_, i64>(0)?, r.get::<_, f64>(1)?))
         })?;
         for row in rows {
             let (unit, rank) = row?;
+            count += 1;
             // FTS5 ranks are negative, the best the lowest.
             found.entry(unit).or_default().0 = -rank;
+        }
+        if count >= cap {
+            words_capped = true;
+        }
+    }
+    let mut overflow = HashSet::new();
+    if words_capped {
+        // `AND` is a subset of `OR`, so `OR` holds every unit the words match.
+        let sql = if opts.records {
+            format!(
+                "WITH m AS MATERIALIZED (\
+                 SELECT rowid AS id FROM units_fts WHERE units_fts MATCH ?1{}\
+                 ) SELECT DISTINCT u.file_id FROM m JOIN units u ON u.id = m.id",
+                filter("rowid")
+            )
+        } else {
+            format!(
+                "SELECT rowid FROM units_fts WHERE units_fts MATCH ?1{}",
+                filter("rowid")
+            )
+        };
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map([known.join(" OR ")], |r| r.get::<_, i64>(0))?;
+        for row in rows {
+            overflow.insert(row?);
         }
     }
     // Trigrams: a term the word index lacks may be part of an indexed word.
@@ -507,19 +546,48 @@ fn retrieve(
         // them a second time, so read their units from the vocabulary.
         let mut holders = conn.prepare_cached(&format!(
             "SELECT doc, count(*) FROM units_inst WHERE term = ?1{} \
-             GROUP BY doc ORDER BY 2 DESC LIMIT {CANDIDATES}",
+             GROUP BY doc ORDER BY 2 DESC LIMIT ?2",
             filter("doc")
         ))?;
+        let mut all_holders = None;
         for word in &words {
-            let rows =
-                holders.query_map([word], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))?;
+            let mut count = 0usize;
+            let rows = holders.query_map(params![word, cap_sql], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+            })?;
             for row in rows {
-                let (unit, count) = row?;
+                let (unit, freq) = row?;
+                count += 1;
                 let entry = found.entry(unit).or_default();
                 // A part of a word counts less than the word.
-                entry.1 += PART_WEIGHT * (1.0 + (count as f64).ln());
+                entry.1 += PART_WEIGHT * (1.0 + (freq as f64).ln());
                 entry.2 |= 1 << i;
                 part_of.insert(i);
+            }
+            if count >= cap {
+                let stmt = match &mut all_holders {
+                    Some(stmt) => stmt,
+                    None => {
+                        let sql = if opts.records {
+                            format!(
+                                "WITH m AS MATERIALIZED (\
+                                 SELECT DISTINCT doc AS id FROM units_inst WHERE term = ?1{}\
+                                 ) SELECT DISTINCT u.file_id FROM m JOIN units u ON u.id = m.id",
+                                filter("doc")
+                            )
+                        } else {
+                            format!(
+                                "SELECT DISTINCT doc FROM units_inst WHERE term = ?1{}",
+                                filter("doc")
+                            )
+                        };
+                        all_holders.insert(conn.prepare(&sql)?)
+                    }
+                };
+                let rows = stmt.query_map([word], |r| r.get::<_, i64>(0))?;
+                for row in rows {
+                    overflow.insert(row?);
+                }
             }
         }
     }
@@ -560,18 +628,20 @@ fn retrieve(
         }
     }
     // Which known terms each candidate holds.
-    let units = id_list(found.keys().copied());
-    for (i, term) in phrasing.terms.iter().enumerate() {
-        if unknown.contains(&i) {
-            continue;
-        }
-        let mut stmt = conn.prepare(&format!(
-            "SELECT rowid FROM units_fts WHERE units_fts MATCH ?1 AND rowid IN ({units})"
-        ))?;
-        let rows = stmt.query_map([term.fts()], |r| r.get::<_, i64>(0))?;
-        for row in rows {
-            if let Some(entry) = found.get_mut(&row?) {
-                entry.2 |= 1 << i;
+    if !found.is_empty() {
+        let units = id_list(found.keys().copied());
+        for (i, term) in phrasing.terms.iter().enumerate() {
+            if unknown.contains(&i) {
+                continue;
+            }
+            let mut stmt = conn.prepare(&format!(
+                "SELECT rowid FROM units_fts WHERE units_fts MATCH ?1 AND +rowid IN ({units})"
+            ))?;
+            let rows = stmt.query_map([term.fts()], |r| r.get::<_, i64>(0))?;
+            for row in rows {
+                if let Some(entry) = found.get_mut(&row?) {
+                    entry.2 |= 1 << i;
+                }
             }
         }
     }
@@ -598,7 +668,11 @@ fn retrieve(
     // A term that is part of an indexed word has units, so it is not absent.
     unknown.retain(|i| !part_of.contains(i));
     // Unordered: `search` ranks the fused scores.
-    Ok((candidates, unknown))
+    Ok(Retrieved {
+        candidates,
+        unknown,
+        overflow,
+    })
 }
 
 /// Reads one unit and its record. With `as_of`, a record that is no longer
@@ -824,10 +898,15 @@ pub fn search(
     };
     // Unit id to the share and the candidate of the phrasing that scores it best.
     let mut best: HashMap<i64, (f64, Candidate)> = HashMap::new();
+    let mut overflow: HashSet<i64> = HashSet::new();
     let mut unknown: Vec<Unknown> = Vec::new();
     let scopes = scope_filter(conn, ctx)?;
     for (i, phrasing) in phrasings.iter().enumerate() {
-        let (candidates, absent) = retrieve(
+        let Retrieved {
+            candidates,
+            unknown: absent,
+            overflow: more_ids,
+        } = retrieve(
             conn,
             ctx,
             i,
@@ -836,6 +915,7 @@ pub fn search(
             scopes.as_deref(),
             allowed.as_ref(),
         )?;
+        overflow.extend(more_ids);
         // Each phrasing adds its min-max normalised score (E1, DR045 of masters).
         // Before 0.19.1 the scale held the priors, so a unit's prior moved
         // the shares of the others; 0.007 nDCG@10 lower (research-factory-309).
@@ -877,6 +957,14 @@ pub fn search(
             }
         }
     }
+    let extra = if overflow.is_empty() {
+        0
+    } else if opts.records {
+        let files: HashSet<i64> = best.values().map(|(_, c)| c.file).collect();
+        overflow.iter().filter(|id| !files.contains(id)).count()
+    } else {
+        overflow.iter().filter(|id| !best.contains_key(id)).count()
+    };
     let ranked: Vec<Candidate> = match opts.filter {
         Some(filter) if phrasings.is_empty() => listed(conn, ctx, opts, filter)?,
         _ => {
@@ -974,7 +1062,7 @@ pub fn search(
         });
     }
     Ok(Outcome {
-        more: total - hits.len(),
+        more: total - hits.len() + extra,
         hits,
         unknown,
         candidates,
