@@ -34,6 +34,36 @@ Accuracy comes before speed. A value you cannot establish is reported as unknown
   6. **Cap new tasks at three per expansion:** file at most three new tasks per expansion (one task may open several candidates; adding a candidate to an existing covering task does not count against the cap). Candidates that pass the test past the cap stay `skimmed` with `past the limit` so a later task on the subject reads the list first.
   7. **Background knowledge is the last resort:** name a candidate from memory only when archive search and reference expansion find nothing; mark it `unverified: background knowledge` and keep it in its own list. A task body or brief that names candidate works gives the citing source and line (`<path>:<line>`) of each, or marks it `unverified: background knowledge`.
 - **Claims:** copy quotations from the extracted text, never from memory. Every number taken from a source must appear in that source's text. Claim only what the depth you reached supports: an abstract does not support a statement about the method.
+- **Search protocol:** before a note may state that a value is "unknown", a work was "not opened", or a search "found no" result (including equivalent phrasing such as "not found", "opened no", or terms in the field's language; status labels such as `found, not opened` in a reference-expansion list follow **Reference expansion**), search five routes and link the line to a search record:
+  1. `archive`: search the project's saved texts and reference registry first with `lab search --in texts <words>` and `lab search --in refs <words>` (matching step 1 of **Reference expansion**).
+  2. `references`: check the references of the works already read on the subject — footnotes and reference lists of saved texts, plus `papers refs` and `papers cited-by` where indexed — following **Reference expansion** (read footnotes by hand when `papers structure` or outside indexes miss them, such as footnote-only or non-English studies).
+  3. `primary`: search for the primary publication of the evidence (editors' volume, plates, transcription, catalogue, or primary dataset), apart from secondary studies of it.
+  4. `field-language`: search routes in the language of the field (such as catalogues, bibliographies, and indexes in that language), not only English-language indexes.
+  5. `indexes`: search outside indexes and catalogues (such as OpenAlex via `papers search`, library catalogues, and the Internet Archive).
+
+  Keep one search-record file per topic note (for example `research/searches/<note>.md`) with one entry per question (`## <entry-id>` in lower-case letters, digits, and hyphens), and link every gap line to its anchor (`[search](../searches/<note>.md#<entry-id>)`). Every one of the five steps must have at least one row across the two tables (a step may appear in both). Write `Protocol: met` when every step has a route tried or a `no action:` row, and `Protocol: not met` naming the tasks that hold the remaining steps. A task's acceptance that a value is "unknown", "not opened", or "not found" is met only when the line links a valid entry whose untried routes each name a board task or `no action:` with a factual reason (an agent's scope cut is not such a fact):
+
+  ```markdown
+  ## <entry-id>
+
+  Lines: `<note>.md` §... "<quoted gap line>" (line N)
+  Question: <question being checked>
+  Protocol: not met. <steps without a search>; <task-id> holds them.
+
+  ### Routes tried
+
+  | Step | Route | Query | Date | Result |
+  | --- | --- | --- | --- | --- |
+  | archive | `lab search --in texts` | <query as typed> | YYYY-MM-DD | <count or saved file> |
+
+  ### Routes not tried
+
+  | Step | Reason | Task |
+  | --- | --- | --- |
+  | primary | <why not searched> | <task-id> (or `no action: <factual reason>`) |
+  ```
+
+  In `Routes tried`, record the route (tool, host, catalogue, or file read), the query as typed, the date (`YYYY-MM-DD`), and the result (count or file where the answer is saved). In `Routes not tried`, record the reason and either the board task id(s) holding the search or `no action:` followed by the fact that makes the search unneeded. Escape a literal pipe inside a table cell as `\|`. Projects can enforce this form through `[[lab.checks]]` using an `rf.finding/1` checker: see guwen's [research/searches/README.md](https://github.com/syz51/guwen/blob/main/research/searches/README.md) for the full form and [tools/search_record_check.py](https://github.com/syz51/guwen/blob/main/tools/search_record_check.py) for an example project check.
 - **Experiments:** run them under `prov run` so the command, code version, inputs and outputs are recorded. Score retrieval with `ireval`, compare systems with its paired randomization test, correct for multiple comparisons, and report effect sizes and confidence intervals at a precision the data supports.
 - **Judgement calls**, such as whether a paraphrase is fair or a source is authoritative: give your verdict with the passage it rests on, and present it as a judgement for a person to confirm.
 
