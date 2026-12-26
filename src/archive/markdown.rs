@@ -1,6 +1,6 @@
 //! Just enough Markdown for link checking: link destinations, heading slugs,
-//! explicit anchors and the first title, outside fenced code, code spans and
-//! HTML comments.
+//! explicit anchors and the first title, outside fenced code, code spans,
+//! HTML comments and LaTeX math.
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::LazyLock;
@@ -91,9 +91,14 @@ pub fn fence_closes(line: &str, (c, n): (u8, usize)) -> bool {
     t.len() >= n && t.iter().all(|&b| b == c)
 }
 
-/// `line` with code spans and HTML comments replaced by spaces and backslash
-/// escapes by `x`, byte for byte, so that positions still index into `line`.
+/// `line` with code spans, HTML comments and LaTeX math replaced by spaces and
+/// backslash escapes by `x`, byte for byte, so that positions still index into
+/// `line`.
 pub(super) fn mask(line: &str, in_comment: &mut bool) -> Vec<u8> {
+    mask_line(line, in_comment, &mut false)
+}
+
+fn mask_line(line: &str, in_comment: &mut bool, in_math: &mut bool) -> Vec<u8> {
     let b = line.as_bytes();
     let mut out = b.to_vec();
     let blank = |out: &mut Vec<u8>, from: usize, to: usize| out[from..to].fill(b' ');
@@ -105,6 +110,20 @@ pub(super) fn mask(line: &str, in_comment: &mut bool) -> Vec<u8> {
                     blank(&mut out, i, j + 3);
                     i = j + 3;
                     *in_comment = false;
+                }
+                None => {
+                    blank(&mut out, i, b.len());
+                    break;
+                }
+            }
+            continue;
+        }
+        if *in_math {
+            match display_math_end(b, i) {
+                Some(end) => {
+                    blank(&mut out, i, end);
+                    i = end;
+                    *in_math = false;
                 }
                 None => {
                     blank(&mut out, i, b.len());
@@ -133,10 +152,90 @@ pub(super) fn mask(line: &str, in_comment: &mut bool) -> Vec<u8> {
                 i += 4;
                 *in_comment = true;
             }
+            b'$' => {
+                let n = b[i..].iter().take_while(|&&c| c == b'$').count();
+                if n == 2 {
+                    if let Some(end) = display_math_end(b, i + 2) {
+                        blank(&mut out, i, end);
+                        i = end;
+                    } else if opens_display_math(&out[..i], &b[i + 2..]) {
+                        blank(&mut out, i, b.len());
+                        *in_math = true;
+                        break;
+                    } else {
+                        i += 2;
+                    }
+                } else if n == 1 {
+                    match inline_math_end(b, i + 1) {
+                        Some(end) => {
+                            blank(&mut out, i, end);
+                            i = end;
+                        }
+                        None => i += 1,
+                    }
+                } else {
+                    i += n;
+                }
+            }
             _ => i += 1,
         }
     }
     out
+}
+
+fn opens_display_math(before: &[u8], after: &[u8]) -> bool {
+    before.iter().all(|&c| c.is_ascii_whitespace() || c == b'>')
+        || after.iter().all(u8::is_ascii_whitespace)
+}
+
+/// Just past the next unescaped `$$` run of length 2 from `j`.
+fn display_math_end(b: &[u8], mut j: usize) -> Option<usize> {
+    while j < b.len() {
+        if b[j] == b'\\' && matches!(b.get(j + 1), Some(b'\\' | b'$')) {
+            j += 2;
+        } else if b[j] == b'$' {
+            let n = b[j..].iter().take_while(|&&c| c == b'$').count();
+            if n == 2 {
+                return Some(j + 2);
+            }
+            j += n;
+        } else {
+            j += 1;
+        }
+    }
+    None
+}
+
+/// Just past the closing `$` of an inline math span whose body starts at
+/// `start`, following Pandoc/GFM dollar-math rules so ordinary currency `$` is
+/// preserved: opening `$` cannot precede whitespace, closing `$` cannot follow
+/// whitespace or precede an ASCII digit, and no unescaped `$` may appear
+/// inside the span.
+fn inline_math_end(b: &[u8], start: usize) -> Option<usize> {
+    let first = *b.get(start)?;
+    if first.is_ascii_whitespace() || first == b'$' {
+        return None;
+    }
+    let mut j = start;
+    while j < b.len() {
+        if b[j] == b'\\' && b.get(j + 1).is_some_and(u8::is_ascii_punctuation) {
+            j += 2;
+        } else if b[j] == b'`' {
+            let n = b[j..].iter().take_while(|&&c| c == b'`').count();
+            j = code_span_end(b, j + n, n).unwrap_or(j + n);
+        } else if b[j..].starts_with(b"<!--") {
+            j = find(b, j + 4, b"-->")? + 3;
+        } else if b[j] == b'$' {
+            let n = b[j..].iter().take_while(|&&c| c == b'$').count();
+            let valid_close = n == 1
+                && !b[j - 1].is_ascii_whitespace()
+                && !b.get(j + 1).is_some_and(u8::is_ascii_digit);
+            return valid_close.then_some(j + 1);
+        } else {
+            j += 1;
+        }
+    }
+    None
 }
 
 fn find(hay: &[u8], from: usize, needle: &[u8]) -> Option<usize> {
@@ -412,6 +511,7 @@ pub fn parse(body: &str, first_line: usize) -> Doc {
     let mut doc = Doc::default();
     let mut fence = None;
     let mut in_comment = false;
+    let mut in_math = false;
     let mut counts: HashMap<String, usize> = HashMap::new();
     let mut add_heading = |doc: &mut Doc, text: &str| {
         let base = slug(&heading_text(text));
@@ -430,15 +530,19 @@ pub fn parse(body: &str, first_line: usize) -> Doc {
             }
             continue;
         }
-        if !in_comment && let Some(open) = fence_open(line) {
+        if !in_comment
+            && !in_math
+            && let Some(open) = fence_open(line)
+        {
             fence = Some(open);
             previous = None;
             continue;
         }
+        let started_in_math = in_math;
         let visible = strip_comments(line, in_comment);
-        let m = mask(line, &mut in_comment);
+        let m = mask_line(line, &mut in_comment, &mut in_math);
         let masked = String::from_utf8_lossy(&m);
-        if let Some((level, text)) = atx(&visible) {
+        if !started_in_math && let Some((level, text)) = atx(&visible) {
             if level == 1 && doc.title.is_none() {
                 doc.title = Some(ATTR_ID.replace_all(text, "").trim().to_string());
             }
@@ -561,6 +665,72 @@ mod tests {
         assert_eq!(dests(text), ["real.md", "after.md", "a_b.md"]);
         let lines: Vec<usize> = parse(text, 10).links.iter().map(|l| l.line).collect();
         assert_eq!(lines, [10, 15, 16]);
+    }
+
+    #[test]
+    fn skips_inline_and_display_latex_math() {
+        let text = "Inline $[a](\\cdots)$ and $\\mathcal{L}[f](s)$ and $[x](\\theta)$ with [real](real.md).\n\
+                    Escaped inside math: $a + \\$5 + [b](\\cdots)$ and $[c](\\theta)\\\\$ and [ok](ok.md).\n\
+                    In link text: [the $\\mathcal{L}[f](s)$ transform](transform.md).\n\
+                    Single-line display: $$[d](\\cdots)$$ and $$ \\mathcal{L}[g](s) $$ [after1](after1.md).\n\
+                    $$\n\
+                    # Not a heading\n\
+                    [e](\\cdots) + [f](\\theta)\n\
+                    [ref]: not-a-ref.md\n\
+                    <!-- not a comment\n\
+                    ---\n\
+                    $$\n\
+                    [after2](after2.md)\n\
+                    $$ [g](\\cdots)\n\
+                    + [h](\\theta) $$ [after3](after3.md)\n\
+                    > $$\n\
+                    > [q](\\cdots)\n\
+                    > $$\n\
+                    > [after4](after4.md)\n";
+        let doc = parse(text, 1);
+        let got: Vec<&str> = doc.links.iter().map(|l| l.dest.as_str()).collect();
+        assert_eq!(
+            got,
+            [
+                "real.md",
+                "ok.md",
+                "transform.md",
+                "after1.md",
+                "after2.md",
+                "after3.md",
+                "after4.md",
+            ]
+        );
+        assert!(
+            doc.anchors.is_empty(),
+            "math leaked anchors: {:?}",
+            doc.anchors
+        );
+        assert_eq!(doc.title, None);
+        let lines: Vec<&str> = text.split('\n').collect();
+        for l in &doc.links {
+            assert_eq!(&lines[l.line - 1][l.span.clone()], l.dest, "{l:?}");
+        }
+    }
+
+    #[test]
+    fn preserves_currency_escaped_dollars_and_non_math_delimiters() {
+        let text = "Costs $5 and see [a](a.md) or $10.\n\
+                    Range $5-$10 [b](b.md) and ($20) [c](c.md) ($30).\n\
+                    Mixed currency and math: $5, see [d](d.md), and $\\mathcal{L}[f](s)$ holds.\n\
+                    Currency with code span: $5, see [e](e.md), use `$` for math.\n\
+                    Escaped: \\$[f](f.md)\\$ and \\$5 [g](g.md) $x$ and \\$$ [h](h.md).\n\
+                    Non-block delimiters: `$$` [i](i.md) <!-- $$ --> [j](j.md) $$$ [k](k.md).\n\
+                    In bash, $$ expands to PID, see [l](l.md).\n\
+                    ```\n$$\n```\n\
+                    [m](m.md)\n";
+        assert_eq!(
+            dests(text),
+            [
+                "a.md", "b.md", "c.md", "d.md", "e.md", "f.md", "g.md", "h.md", "i.md", "j.md",
+                "k.md", "l.md", "m.md",
+            ]
+        );
     }
 
     #[test]
