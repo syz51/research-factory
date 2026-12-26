@@ -367,6 +367,48 @@ fn lab_finding(rule: &'static str, severity: Severity, subject: &str, message: S
     Finding::lab(rule, severity, subject, message)
 }
 
+/// How long one check may run before its process group is killed.
+const CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
+/// How long to wait for stdout and stderr to close after a check exits
+/// before killing any leftover process in its group.
+const CHECK_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+#[derive(Default)]
+struct PipeOutput {
+    stdout: Option<std::io::Result<Vec<u8>>>,
+    stderr: Option<std::io::Result<Vec<u8>>>,
+}
+
+fn drain_into(
+    rx: &std::sync::mpsc::Receiver<(u8, std::io::Result<Vec<u8>>)>,
+    out: &mut PipeOutput,
+    timeout: std::time::Duration,
+) {
+    let deadline = Instant::now() + timeout;
+    while out.stdout.is_none() || out.stderr.is_none() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        match rx.recv_timeout(remaining) {
+            Ok((0, res)) => out.stdout = Some(res),
+            Ok((_, res)) => out.stderr = Some(res),
+            Err(_) => break,
+        }
+    }
+}
+
+fn format_timeout(d: std::time::Duration) -> String {
+    if d.subsec_nanos() == 0 {
+        format!("{} s", d.as_secs())
+    } else {
+        format!("{} ms", d.as_millis())
+    }
+}
+
+fn stderr_tail(bytes: &[u8]) -> String {
+    let stderr = String::from_utf8_lossy(bytes);
+    let lines: Vec<&str> = stderr.lines().filter(|l| !l.trim().is_empty()).collect();
+    lines[lines.len().saturating_sub(3)..].join(" | ")
+}
+
 /// Runs one checker in `root` (the project root, or a replayed commit's copy
 /// of it) and parses its stdout. Its program resolves against the project
 /// root, so a replay runs today's checker. With `fallback`, the root is a
@@ -377,7 +419,13 @@ fn run_one(
     spec: &CheckSpec,
     version: Option<String>,
     fallback: Option<&crate::worktree::Fallback>,
+    timeout: std::time::Duration,
+    drain_timeout: std::time::Duration,
 ) -> (CheckOutcome, Vec<Finding>, Vec<Measure>) {
+    use std::io::Read as _;
+    use std::os::unix::process::CommandExt as _;
+    use std::process::Stdio;
+
     let cwd = spec
         .cwd
         .as_deref()
@@ -388,11 +436,6 @@ fn run_one(
         None => (spec.run[1..].to_vec(), Vec::new()),
     };
     let started = Instant::now();
-    let output = Command::new(&program)
-        .args(&args)
-        .current_dir(&cwd)
-        .output();
-    let duration_ms = started.elapsed().as_millis();
     let mut outcome = CheckOutcome {
         name: spec.name.clone(),
         command: spec.run.clone(),
@@ -400,13 +443,22 @@ fn run_one(
         status: "failed".into(),
         findings: 0,
         unparsed: 0,
-        duration_ms,
+        duration_ms: 0,
         version,
         uncommitted_inputs: Vec::new(),
     };
-    let output = match output {
-        Ok(output) => output,
+    let mut child = match Command::new(&program)
+        .args(&args)
+        .current_dir(&cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0)
+        .spawn()
+    {
+        Ok(child) => child,
         Err(e) => {
+            outcome.duration_ms = started.elapsed().as_millis();
             let f = lab_finding(
                 "check-failed",
                 Severity::Error,
@@ -417,11 +469,126 @@ fn run_one(
             return (outcome, vec![f], Vec::new());
         }
     };
-    outcome.exit = output.status.code();
+    let pgid = child.id();
+    // Threads drain stdout and stderr concurrently so a checker with large
+    // output never blocks on a full pipe buffer.
+    let mut stdout_pipe = child.stdout.take().expect("stdout is piped");
+    let mut stderr_pipe = child.stderr.take().expect("stderr is piped");
+    let (tx, rx) = std::sync::mpsc::channel();
+    let tx_out = tx.clone();
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let res = stdout_pipe.read_to_end(&mut bytes).map(|_| bytes);
+        let _ = tx_out.send((0u8, res));
+    });
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let res = stderr_pipe.read_to_end(&mut bytes).map(|_| bytes);
+        let _ = tx.send((1u8, res));
+    });
+
+    let status = match crate::lesson_loop::wait_for(&mut child, timeout) {
+        Ok(crate::lesson_loop::Ended::Exit(status)) => status,
+        Ok(crate::lesson_loop::Ended::TimedOut) => {
+            let mut pipes = PipeOutput::default();
+            drain_into(&rx, &mut pipes, drain_timeout);
+            outcome.duration_ms = started.elapsed().as_millis();
+            let tail = pipes
+                .stderr
+                .and_then(Result::ok)
+                .map(|b| stderr_tail(&b))
+                .unwrap_or_default();
+            let limit = format_timeout(timeout);
+            let message = if tail.is_empty() {
+                format!("timed out after {limit}")
+            } else {
+                format!("timed out after {limit}: {tail}")
+            };
+            let f = lab_finding("check-failed", Severity::Error, &spec.name, message);
+            outcome.findings = 1;
+            return (outcome, vec![f], Vec::new());
+        }
+        Err(e) => {
+            if !crate::lesson_loop::kill_process_group(pgid) {
+                let _ = child.kill();
+            }
+            let _ = child.wait();
+            outcome.duration_ms = started.elapsed().as_millis();
+            let f = lab_finding(
+                "check-failed",
+                Severity::Error,
+                &spec.name,
+                format!("waiting for `{}`: {e}", program.display()),
+            );
+            outcome.findings = 1;
+            return (outcome, vec![f], Vec::new());
+        }
+    };
+
+    let mut pipes = PipeOutput::default();
+    drain_into(&rx, &mut pipes, drain_timeout);
+    if pipes.stdout.is_none() || pipes.stderr.is_none() {
+        // A leftover process in the group still holds stdout or stderr open
+        // after the checker exited; kill the group so it neither holds
+        // `lab check` nor outlives it.
+        crate::lesson_loop::kill_process_group(pgid);
+        drain_into(&rx, &mut pipes, std::time::Duration::from_secs(1));
+        outcome.duration_ms = started.elapsed().as_millis();
+        outcome.exit = status.code();
+        let tail = pipes
+            .stderr
+            .and_then(Result::ok)
+            .map(|b| stderr_tail(&b))
+            .unwrap_or_default();
+        let limit = format_timeout(drain_timeout);
+        let message = if tail.is_empty() {
+            format!(
+                "exit {:?}: output stayed open for {limit} after exit",
+                outcome.exit
+            )
+        } else {
+            format!(
+                "exit {:?}: output stayed open for {limit} after exit: {tail}",
+                outcome.exit
+            )
+        };
+        let f = lab_finding("check-failed", Severity::Error, &spec.name, message);
+        outcome.findings = 1;
+        return (outcome, vec![f], Vec::new());
+    }
+
+    outcome.duration_ms = started.elapsed().as_millis();
+    outcome.exit = status.code();
+    let stdout = match pipes.stdout.expect("stdout drained") {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            let f = lab_finding(
+                "check-failed",
+                Severity::Error,
+                &spec.name,
+                format!("reading stdout of `{}`: {e}", program.display()),
+            );
+            outcome.findings = 1;
+            return (outcome, vec![f], Vec::new());
+        }
+    };
+    let stderr = match pipes.stderr.expect("stderr drained") {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            let f = lab_finding(
+                "check-failed",
+                Severity::Error,
+                &spec.name,
+                format!("reading stderr of `{}`: {e}", program.display()),
+            );
+            outcome.findings = 1;
+            return (outcome, vec![f], Vec::new());
+        }
+    };
     let mut findings = Vec::new();
     let mut measures = Vec::new();
     let mut first_unparsed = None;
-    for (i, line) in String::from_utf8_lossy(&output.stdout).lines().enumerate() {
+    for (i, line) in String::from_utf8_lossy(&stdout).lines().enumerate() {
         let line = line.trim();
         if line.is_empty() {
             continue;
@@ -481,9 +648,7 @@ fn run_one(
         }
     }
     if !matches!(outcome.exit, Some(0 | 1)) {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let lines: Vec<&str> = stderr.lines().filter(|l| !l.trim().is_empty()).collect();
-        let tail = lines[lines.len().saturating_sub(3)..].join(" | ");
+        let tail = stderr_tail(&stderr);
         findings.push(lab_finding(
             "check-failed",
             Severity::Error,
@@ -643,13 +808,41 @@ pub(crate) fn run_checks(
     linked: &BTreeMap<String, Vec<String>>,
     fallback: Option<&crate::worktree::Fallback>,
 ) -> Ran {
+    run_checks_bounded(
+        project,
+        root,
+        specs,
+        linked,
+        fallback,
+        CHECK_TIMEOUT,
+        CHECK_DRAIN_TIMEOUT,
+    )
+}
+
+fn run_checks_bounded(
+    project: &Project,
+    root: &Path,
+    specs: &[&CheckSpec],
+    linked: &BTreeMap<String, Vec<String>>,
+    fallback: Option<&crate::worktree::Fallback>,
+    timeout: std::time::Duration,
+    drain_timeout: std::time::Duration,
+) -> Ran {
     let mut ran = Ran {
         outcomes: Vec::new(),
         items: Vec::new(),
         measures: Vec::new(),
     };
     let results = parallel_map(specs, |spec| {
-        run_one(project, root, spec, version(project, root, spec), fallback)
+        run_one(
+            project,
+            root,
+            spec,
+            version(project, root, spec),
+            fallback,
+            timeout,
+            drain_timeout,
+        )
     });
     for (spec, (mut outcome, findings, measured)) in specs.iter().zip(results) {
         outcome.uncommitted_inputs = linked.get(&spec.name).cloned().unwrap_or_default();
@@ -1682,5 +1875,158 @@ Body.
         let report = run(&p, &[]).unwrap();
         assert!(report.run.header.checks[0].ran());
         assert_eq!(history(&p).unwrap().len(), 1);
+    }
+
+    fn assert_process_gone(pid: &str) {
+        let start = Instant::now();
+        loop {
+            let alive = Command::new("/bin/kill")
+                .args(["-0", pid])
+                .stderr(std::process::Stdio::null())
+                .status()
+                .unwrap()
+                .success();
+            if !alive {
+                break;
+            }
+            assert!(
+                start.elapsed() < std::time::Duration::from_secs(5),
+                "process {pid} survived"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn hung_checker_times_out_and_kills_its_process_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("grandchild.pid");
+        let measure = r#"{"schema":"rf.measure/1","tool":"t","unit":"sentence","count":3}"#;
+        let script = format!(
+            "echo '{measure}'; echo 'still working' >&2; sleep 60 & echo $! > '{}'; wait",
+            pid_file.display()
+        );
+        let p = project(
+            dir.path(),
+            &format!(
+                "[[lab.checks]]\nname = \"hung\"\nrun = [\"sh\", \"-c\", {}]\n",
+                serde_json::to_string(&script).unwrap()
+            ),
+        );
+        let specs = select(&p, &[]).unwrap();
+        let limit = std::time::Duration::from_secs(1);
+        let started = Instant::now();
+        let ran = run_checks_bounded(
+            &p,
+            &p.root,
+            &specs,
+            &BTreeMap::new(),
+            None,
+            limit,
+            CHECK_DRAIN_TIMEOUT,
+        );
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= std::time::Duration::from_millis(900)
+                && elapsed < std::time::Duration::from_secs(10),
+            "expected timeout around 1 s, got {elapsed:?}"
+        );
+        let outcome = &ran.outcomes[0];
+        assert!(!outcome.ran());
+        assert_eq!(outcome.status, "failed");
+        assert_eq!(outcome.exit, None);
+        assert_eq!(outcome.findings, 1);
+        assert!(ran.measures.is_empty());
+        assert_eq!(ran.items.len(), 1);
+        let finding = &ran.items[0].finding;
+        assert_eq!(finding.rule, "check-failed");
+        assert_eq!(finding.severity, Severity::Error);
+        assert_eq!(finding.subject, "hung");
+        assert!(
+            finding.message.contains("1 s"),
+            "expected limit in message: {}",
+            finding.message
+        );
+        assert!(
+            finding.message.contains("still working"),
+            "expected stderr tail in message: {}",
+            finding.message
+        );
+
+        let grandchild = std::fs::read_to_string(&pid_file).unwrap();
+        let grandchild = grandchild.trim();
+        assert!(!grandchild.is_empty(), "grandchild pid was not recorded");
+        assert_process_gone(grandchild);
+    }
+
+    #[test]
+    fn exiting_checker_with_child_holding_stdout_ends_promptly_and_kills_child() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("child.pid");
+        let script = format!("sleep 60 & echo $! > '{}'; exit 0", pid_file.display());
+        let p = project(
+            dir.path(),
+            &format!(
+                "[[lab.checks]]\nname = \"leaker\"\nrun = [\"sh\", \"-c\", {}]\n",
+                serde_json::to_string(&script).unwrap()
+            ),
+        );
+        let started = Instant::now();
+        let report = run(&p, &[]).unwrap();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(10),
+            "expected drain timeout well below 600 s limit, got {elapsed:?}"
+        );
+        let outcome = &report.run.header.checks[0];
+        assert!(!outcome.ran());
+        assert_eq!(outcome.status, "failed");
+        assert_eq!(outcome.exit, Some(0));
+        assert_eq!(outcome.findings, 1);
+        assert!(report.run.measures.is_empty());
+        assert_eq!(report.run.items.len(), 1);
+        let finding = &report.run.items[0].finding;
+        assert_eq!(finding.rule, "check-failed");
+        assert_eq!(finding.severity, Severity::Error);
+        assert_eq!(finding.subject, "leaker");
+        assert!(
+            finding.message.contains("2 s"),
+            "expected drain limit in message: {}",
+            finding.message
+        );
+
+        let child_pid = std::fs::read_to_string(&pid_file).unwrap();
+        let child_pid = child_pid.trim();
+        assert!(!child_pid.is_empty(), "child pid was not recorded");
+        assert_process_gone(child_pid);
+    }
+
+    #[test]
+    fn checker_with_large_output_does_not_deadlock_on_pipes() {
+        let dir = tempfile::tempdir().unwrap();
+        let line = format!("{FINDING_B}\n");
+        let out = dir.path().join("big.jsonl");
+        std::fs::write(&out, line.repeat(2000)).unwrap();
+        let p = project(
+            dir.path(),
+            &format!(
+                "[[lab.checks]]\nname = \"big\"\nrun = [\"cat\", {}]\n",
+                serde_json::to_string(&out.display().to_string()).unwrap()
+            ),
+        );
+        let report = run(&p, &[]).unwrap();
+        let outcome = &report.run.header.checks[0];
+        assert!(outcome.ran());
+        assert_eq!(outcome.findings, 2000);
+    }
+
+    #[test]
+    fn timeout_labels_use_seconds_or_milliseconds() {
+        assert_eq!(format_timeout(CHECK_TIMEOUT), "600 s");
+        assert_eq!(format_timeout(std::time::Duration::from_secs(1)), "1 s");
+        assert_eq!(
+            format_timeout(std::time::Duration::from_millis(200)),
+            "200 ms"
+        );
     }
 }

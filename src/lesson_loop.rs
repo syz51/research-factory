@@ -193,6 +193,21 @@ pub(crate) enum Ended {
     TimedOut,
 }
 
+/// Sends `SIGKILL` to every process in process group `pgid`.
+pub(crate) fn kill_process_group(pgid: u32) -> bool {
+    if pgid == 0 {
+        return false;
+    }
+    let group = format!("-{pgid}");
+    Command::new("/bin/kill")
+        .args(["-KILL", "--", &group])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
 /// Waits for a child started in its own process group (`process_group(0)`);
 /// on timeout kills the whole group, so programs a wrapper such as `sh`
 /// started do not outlive it.
@@ -206,14 +221,7 @@ pub(crate) fn wait_for(
             return Ok(Ended::Exit(status));
         }
         if start.elapsed() >= timeout {
-            let group = format!("-{}", child.id());
-            let killed = Command::new("/bin/kill")
-                .args(["-KILL", "--", &group])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-            if !killed.is_ok_and(|s| s.success()) {
+            if !kill_process_group(child.id()) {
                 // The group is already gone, or kill failed: at least the child.
                 let _ = child.kill();
             }
