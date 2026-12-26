@@ -792,6 +792,11 @@ fn version_of(project: &Project, root: &Path, argv: &[String]) -> Result<String,
 
 pub fn run(project: &Project, only: &[String]) -> Result<Report, String> {
     let specs = select(project, only)?;
+    crate::lessons::load(&project.lessons_dir())?;
+    run_selected(project, &specs)
+}
+
+pub(crate) fn run_selected(project: &Project, specs: &[&CheckSpec]) -> Result<Report, String> {
     let baseline = Baseline::load(project)?;
     let at = finding::now();
     // `dirty` is the work tree's state when the run starts, so `git status`
@@ -812,7 +817,7 @@ pub fn run(project: &Project, only: &[String]) -> Result<Report, String> {
     let ran = run_checks(
         project,
         &project.root,
-        &specs,
+        specs,
         &BTreeMap::new(),
         fallback.as_ref(),
     );
@@ -822,7 +827,7 @@ pub fn run(project: &Project, only: &[String]) -> Result<Report, String> {
     });
     if let Some(fallback) = &fallback {
         // Any doubt stores the run, as when the main checkout cannot be found.
-        let lacking = lacking_inputs(project, &specs, &ran.items, fallback).unwrap_or_else(|e| {
+        let lacking = lacking_inputs(project, specs, &ran.items, fallback).unwrap_or_else(|e| {
             eprintln!("lab: {e}; the run is stored");
             BTreeSet::new()
         });
@@ -1635,5 +1640,47 @@ mod tests {
             mismatch[0].finding.message,
             "exited 0 but reported 1 error finding(s)"
         );
+    }
+
+    #[test]
+    fn invalid_lesson_fails_check_without_storing_a_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = project(dir.path(), &emit_script(dir.path(), &[FINDING_B], 0, false));
+        let lessons_dir = p.lessons_dir();
+        std::fs::create_dir_all(&lessons_dir).unwrap();
+        let lesson = lessons_dir.join("missing-adopted.md");
+        let invalid = "\
+---
+id: missing-adopted
+title: Missing adopted date
+kind: bad
+status: adopted
+scope: workflow
+rule: Keep the adopted date on adopted lessons.
+created: 2026-11-07
+updated: 2026-11-07
+---
+
+Body.
+";
+        std::fs::write(&lesson, invalid).unwrap();
+        let err = run(&p, &[]).err().unwrap();
+        assert!(
+            err.contains("missing-adopted.md") && err.contains("needs `adopted`"),
+            "{err}"
+        );
+        assert!(
+            history(&p).unwrap().is_empty(),
+            "failing check must not store a run"
+        );
+
+        let valid = invalid.replace(
+            "updated: 2026-11-07\n",
+            "updated: 2026-11-07\nadopted: 2026-11-07\n",
+        );
+        std::fs::write(&lesson, valid).unwrap();
+        let report = run(&p, &[]).unwrap();
+        assert!(report.run.header.checks[0].ran());
+        assert_eq!(history(&p).unwrap().len(), 1);
     }
 }

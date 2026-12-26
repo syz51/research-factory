@@ -1017,3 +1017,124 @@ fn check_at_replays_commits_in_a_temporary_worktree() {
     let out = lab_in(d, ceiling, tmp, &["check", "--at", &second, "--new-only"]);
     assert_eq!(out.status.code(), Some(2), "--at conflicts with --new-only");
 }
+
+#[test]
+fn check_validates_lessons_and_stores_no_run_when_invalid() {
+    let dir = tempfile::tempdir().unwrap();
+    let ceiling = dir.path();
+    let d = &ceiling.join("repo");
+    std::fs::create_dir_all(d).unwrap();
+    project(d);
+    std::fs::write(d.join("f.jsonl"), "").unwrap();
+    let add = lab(
+        d,
+        &[
+            "lesson",
+            "add",
+            "--id",
+            "quote-from-text",
+            "--title",
+            "Quote from text",
+            "--kind",
+            "bad",
+            "--rule",
+            "Copy quotations from extracted text.",
+            "--status",
+            "adopted",
+        ],
+    );
+    assert!(add.status.success(), "{}", stderr(&add));
+    git(d, ceiling, &["init", "-q"]);
+    git(d, ceiling, &["add", "-A"]);
+    git(d, ceiling, &["commit", "-qm", "init"]);
+
+    // Valid adopted lesson passes and stores a clean run.
+    let (out, new) = check_stores(d, ceiling, &["--new-only"]);
+    assert_eq!(
+        (out.status.code(), new.len()),
+        (Some(0), 1),
+        "{}{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let header: serde_json::Value = serde_json::from_str(
+        std::fs::read_to_string(&new[0])
+            .unwrap()
+            .lines()
+            .next()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(header["dirty"], false, "{header}");
+    git(d, ceiling, &["add", ".research/lab/checks"]);
+    git(d, ceiling, &["commit", "-qm", "store initial check run"]);
+
+    // Rewrite the adopted lesson's rule and drop `adopted:`, then commit so the worktree is clean.
+    let lesson_path = d.join("lessons/quote-from-text.md");
+    let valid_text = std::fs::read_to_string(&lesson_path).unwrap();
+    let rewritten_valid = valid_text.replace(
+        "Copy quotations from extracted text.",
+        "Copy quotations verbatim from extracted text.",
+    );
+    assert_ne!(valid_text, rewritten_valid);
+    let broken_text: String = rewritten_valid
+        .lines()
+        .filter(|l| !l.starts_with("adopted:"))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    assert_ne!(rewritten_valid, broken_text);
+    std::fs::write(&lesson_path, &broken_text).unwrap();
+    git(d, ceiling, &["add", "lessons/quote-from-text.md"]);
+    git(
+        d,
+        ceiling,
+        &["commit", "-qm", "rewrite lesson and drop adopted"],
+    );
+
+    // `lab check --new-only` fails, names the file and field, and stores no run.
+    let (out, new) = check_stores(d, ceiling, &["--new-only"]);
+    assert_eq!(out.status.code(), Some(2), "{}", stdout(&out));
+    let err = stderr(&out);
+    assert!(
+        err.contains("quote-from-text.md") && err.contains("needs `adopted`"),
+        "{err}"
+    );
+    assert!(new.is_empty(), "failing check stored run(s): {new:?}");
+
+    // Plain `lab check` fails the same way and stores no run.
+    let (plain, new) = check_stores(d, ceiling, &[]);
+    assert_eq!(plain.status.code(), Some(2), "{}", stdout(&plain));
+    assert_eq!(stderr(&plain), err);
+    assert!(new.is_empty(), "failing check stored run(s): {new:?}");
+
+    // `lab check` and `lab retro` produce the exact same lesson validation error.
+    let retro = isolated(&mut Command::new(env!("CARGO_BIN_EXE_lab")), ceiling)
+        .arg("retro")
+        .current_dir(d)
+        .output()
+        .expect("run lab retro");
+    assert_eq!(retro.status.code(), Some(2));
+    assert_eq!(stderr(&retro), err);
+
+    // Restoring `adopted:` lets `lab check --new-only` pass and store a clean run.
+    std::fs::write(&lesson_path, &rewritten_valid).unwrap();
+    git(d, ceiling, &["add", "lessons/quote-from-text.md"]);
+    git(d, ceiling, &["commit", "-qm", "restore adopted date"]);
+    let (ok, new) = check_stores(d, ceiling, &["--new-only"]);
+    assert_eq!(
+        (ok.status.code(), new.len()),
+        (Some(0), 1),
+        "{}{}",
+        stdout(&ok),
+        stderr(&ok)
+    );
+    let header: serde_json::Value = serde_json::from_str(
+        std::fs::read_to_string(&new[0])
+            .unwrap()
+            .lines()
+            .next()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(header["dirty"], false, "{header}");
+}

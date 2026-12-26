@@ -338,3 +338,177 @@ fn an_anchor_finds_its_text_across_two_edits_and_old_versions_are_bounded() {
     ok(d, &["search", "wombat"]);
     assert_eq!(old_anchors(d, DR003), (0, 0, 0));
 }
+
+fn git_cmd(dir: &Path, ceiling: &Path, args: &[&str]) {
+    let out = Command::new("git")
+        .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CEILING_DIRECTORIES", ceiling)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .output()
+        .expect("run git");
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn lab_isolated(dir: &Path, ceiling: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_lab"))
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CEILING_DIRECTORIES", ceiling)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .output()
+        .expect("run lab")
+}
+
+#[test]
+fn opens_an_ignored_paper_text_from_the_main_checkout_in_a_linked_worktree() {
+    let dir = tempfile::tempdir().unwrap();
+    let ceiling = dir.path();
+    let (main, linked) = (ceiling.join("main"), ceiling.join("linked"));
+    write(
+        &main,
+        "research.toml",
+        &format!("[papers]\nregistry = \"refs/registry.jsonl\"\n\n{CONFIG}"),
+    );
+    write(
+        &main,
+        DR001,
+        "---\ntitle: Use BM25\ndate: 2026-01-10\nstatus: accepted\n---\n# DR001\n\nTracked note.\n",
+    );
+    write(
+        &main,
+        "refs/registry.jsonl",
+        "{\"key\":\"1\",\"title\":\"Axolotl Paper\",\"texts\":[{\"path\":\"refs/texts/1.txt\"}]}\n\
+         {\"key\":\"2\",\"title\":\"Okapi Paper\",\"texts\":[{\"path\":\"refs/texts/2.md\"}]}\n",
+    );
+    write(&main, ".gitignore", "refs/texts/\n.research/\n");
+    git_cmd(&main, ceiling, &["init", "-q", "-b", "main"]);
+    git_cmd(&main, ceiling, &["add", "."]);
+    git_cmd(&main, ceiling, &["commit", "-q", "-m", "fixture"]);
+    git_cmd(
+        &main,
+        ceiling,
+        &["worktree", "add", "-q", linked.to_str().unwrap()],
+    );
+
+    write(
+        &main,
+        "refs/texts/1.txt",
+        "Axolotl Title\nThe axolotl telemetry pipeline measures drift.\nLine three.\n",
+    );
+    let text2 = "---\ntitle: Okapi\n---\n# Okapi\n\nOkapi findings in line six.\n";
+    write(&main, "refs/texts/2.md", text2);
+    let sha2: String = {
+        use sha2::{Digest, Sha256};
+        Sha256::digest(text2.as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    };
+    write(
+        &main,
+        "refs/texts/2.md.structure.json",
+        &serde_json::json!({
+            "schema": "rf.paper-structure/1",
+            "text": {"sha256": sha2},
+            "sections": [
+                {"kind": "front", "heading": null, "first_line": 1, "last_line": 3},
+                {"kind": "body", "heading": "Okapi", "first_line": 4, "last_line": 6},
+            ],
+        })
+        .to_string(),
+    );
+    assert!(!linked.join("refs/texts").exists());
+
+    // Search finds the paper text from the main checkout and returns its anchor and hash.
+    let o = lab_isolated(&linked, ceiling, &["search", "--json", "axolotl telemetry"]);
+    assert_eq!(
+        o.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    let found: Value = serde_json::from_slice(&o.stdout).expect("valid search JSON");
+    let anchor = found["hits"][0]["anchor"].as_str().unwrap().to_string();
+    let hash = found["hits"][0]["hash"].as_str().unwrap().to_string();
+    assert!(anchor.starts_with("refs/texts/1.txt#L"), "{anchor}");
+
+    // `lab open` opens the paper text by anchor, bare path, path:line and content hash.
+    let notice = "from the main checkout";
+    for target in [
+        anchor.as_str(),
+        "refs/texts/1.txt",
+        "refs/texts/1.txt:2",
+        hash.as_str(),
+    ] {
+        let o = lab_isolated(&linked, ceiling, &["open", target]);
+        let out = String::from_utf8_lossy(&o.stdout);
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert_eq!(o.status.code(), Some(0), "{target}: {err}");
+        assert!(out.contains("axolotl telemetry"), "{target}: {out}");
+        assert!(
+            err.contains("lab: this linked git worktree lacks ")
+                && err.matches(notice).count() == 1,
+            "{target}: {err}"
+        );
+    }
+
+    // Bare path with front matter reads from the main checkout to skip front matter.
+    let o = lab_isolated(&linked, ceiling, &["open", "--json", "refs/texts/2.md"]);
+    assert_eq!(
+        o.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    let unit: Value = serde_json::from_slice(&o.stdout).expect("valid open JSON");
+    assert_eq!(unit["path"], "refs/texts/2.md");
+    assert_eq!(unit["anchor"], "refs/texts/2.md#L4-L6", "{unit}");
+    assert_eq!(unit["lines"][0], "# Okapi", "{unit}");
+
+    // Even when `default_scopes` omits `texts` (after `texts` is already indexed),
+    // `lab open` opens the paper text from the main checkout and prints a notice.
+    let cfg = std::fs::read_to_string(linked.join("research.toml")).unwrap();
+    write(
+        &linked,
+        "research.toml",
+        &format!("{cfg}\n[lab.search]\ndefault_scopes = [\"notes\"]\n"),
+    );
+    let o = lab_isolated(&linked, ceiling, &["open", &anchor]);
+    let out = String::from_utf8_lossy(&o.stdout);
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert_eq!(o.status.code(), Some(0), "{err}");
+    assert!(out.contains("axolotl telemetry"), "{out}");
+    assert!(
+        err.contains("lab: this linked git worktree lacks ") && err.matches(notice).count() == 1,
+        "{err}"
+    );
+    write(&linked, "research.toml", &cfg);
+
+    // The main checkout prints no main-checkout notice.
+    let o = lab_isolated(&main, ceiling, &["open", &anchor]);
+    assert_eq!(o.status.code(), Some(0));
+    assert!(
+        !String::from_utf8_lossy(&o.stderr).contains("main checkout"),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+
+    // Deleting a tracked file in the linked worktree does not fall back to the main checkout.
+    std::fs::remove_file(linked.join(DR001)).unwrap();
+    let o = lab_isolated(&linked, ceiling, &["open", DR001]);
+    assert_eq!(o.status.code(), Some(2));
+}
