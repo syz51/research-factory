@@ -15,7 +15,14 @@
 #   `perl -i`, `find -delete`, `find -exec rm`, or git rm, mv, clean, checkout
 #   or restore (not `restore --staged` alone), and names a path under
 #   .research/lab/checks (or `checks/` from .research/lab). After `xargs`, a
-#   path named anywhere in the command counts.
+#   path named anywhere in the command counts. For direct `rm` or `unlink`
+#   (not via `xargs`), targets are allowed when every operand is an untracked
+#   regular file at `.research/lab/checks/*.jsonl` inside a git working tree
+#   (not tracked in the index or HEAD, not a symlink, not a directory) whose
+#   raw git blob hash matches the committed regular-file blob at the same
+#   repo-relative path on `origin/HEAD` (falling back to `origin/main` or
+#   `origin/master`), so a shared checkout can clear already-merged untracked
+#   runs before `git pull --ff-only`.
 # - cp, install or ln into .research/lab/checks, tee or `dd of=` on it, and a
 #   redirect (`>` or `>>`) into it.
 # - rm, rmdir or `git rm` of a directory that holds stored runs (the checks
@@ -210,6 +217,116 @@ is_scratch_dir() {
     return 1
 }
 
+# True when $1 is an untracked regular file at `.research/lab/checks/*.jsonl`
+# inside a git working tree (not in the index, not in HEAD, not a symlink, not
+# a directory) whose raw git blob hash matches the committed regular-file blob
+# at the same repo-relative path on `origin/HEAD` (falling back to
+# `origin/main` or `origin/master`).
+is_untracked_run_matching_origin() {
+    _f=$1
+    [ -n "$_f" ] || return 1
+    [ ! -L "$_f" ] && [ -f "$_f" ] || return 1
+    _base=${_f##*/}
+    case "$_base" in
+        *.jsonl) ;;
+        *) return 1 ;;
+    esac
+    _parent=${_f%/*}
+    [ -n "$_parent" ] || _parent=/
+    _parent_real=$(cd -- "$_parent" 2>/dev/null && pwd -P) || return 1
+    case "$_parent_real" in
+        */.research/lab/checks) ;;
+        *) return 1 ;;
+    esac
+    _full_real="$_parent_real/$_base"
+    [ ! -L "$_full_real" ] && [ -f "$_full_real" ] || return 1
+
+    _inside=$(git -C "$_parent_real" rev-parse --is-inside-work-tree 2>/dev/null) || return 1
+    [ "$_inside" = true ] || return 1
+    _top=$(git -C "$_parent_real" rev-parse --show-toplevel 2>/dev/null) || return 1
+    _top_real=$(cd -- "$_top" 2>/dev/null && pwd -P) || return 1
+    case "$_full_real" in
+        "$_top_real"/*) _rel=${_full_real#"$_top_real"/} ;;
+        *) return 1 ;;
+    esac
+    case "$_rel" in
+        .research/lab/checks/*.jsonl | */.research/lab/checks/*.jsonl) ;;
+        *) return 1 ;;
+    esac
+
+    # Must be untracked: not in index and not in HEAD.
+    git --literal-pathspecs -C "$_top_real" ls-files --error-unmatch -- "$_rel" >/dev/null 2>&1 && return 1
+    git -C "$_top_real" cat-file -e "HEAD:$_rel" 2>/dev/null && return 1
+    _untracked=$(git --literal-pathspecs -C "$_top_real" ls-files --others -- "$_rel" 2>/dev/null) || return 1
+    [ -n "$_untracked" ] || return 1
+
+    # Resolve origin/HEAD, falling back to origin/main then origin/master.
+    _origin_ref=""
+    for _ref in refs/remotes/origin/HEAD refs/remotes/origin/main refs/remotes/origin/master; do
+        if git -C "$_top_real" rev-parse --verify --quiet "${_ref}^{commit}" >/dev/null 2>&1; then
+            _origin_ref=$_ref
+            break
+        fi
+    done
+    [ -n "$_origin_ref" ] || return 1
+
+    # Must be a regular-file blob on origin with matching git blob hash.
+    _tree_entry=$(git --literal-pathspecs -C "$_top_real" ls-tree "$_origin_ref" -- "$_rel" 2>/dev/null) || return 1
+    [ -n "$_tree_entry" ] || return 1
+    case "$_tree_entry" in *"$nl"*) return 1 ;; esac
+    _tab=$(printf '\t')
+    _meta=${_tree_entry%%"$_tab"*}
+    _mode=${_meta%% *}
+    _rest=${_meta#* }
+    _type=${_rest%% *}
+    _origin_hash=${_rest#* }
+    case "$_mode" in
+        100644 | 100755) ;;
+        *) return 1 ;;
+    esac
+    [ "$_type" = blob ] && [ -n "$_origin_hash" ] || return 1
+
+    _local_hash=$(git -C "$_top_real" hash-object --no-filters -- "$_full_real" 2>/dev/null) || return 1
+    [ -n "$_local_hash" ] && [ "$_local_hash" = "$_origin_hash" ]
+}
+
+# True when every non-option operand of `rm` or `unlink` (read from directory
+# $1) satisfies `is_untracked_run_matching_origin`, with at least one operand.
+all_untracked_runs_matching_origin() {
+    _dir=$1
+    shift
+    _count=0
+    _end_opts=0
+    for _w in "$@"; do
+        if [ "$_end_opts" = 0 ]; then
+            case "$_w" in
+                --) _end_opts=1; continue ;;
+                -*) continue ;;
+            esac
+        fi
+        _quoted=0
+        case "$_w" in \'*\' | \"*\") _quoted=1 ;; esac
+        _p=$(abs "$_w" "$_dir")
+        if [ "$_quoted" = 1 ]; then
+            _count=$((_count + 1))
+            is_untracked_run_matching_origin "$_p" || return 1
+        else
+            set +f
+            _old_ifs=$IFS
+            IFS=
+            for _e in $_p; do
+                IFS=$_old_ifs
+                set -f
+                _count=$((_count + 1))
+                is_untracked_run_matching_origin "$_e" || return 1
+            done
+            IFS=$_old_ifs
+            set -f
+        fi
+    done
+    [ "$_count" -gt 0 ]
+}
+
 if printf '%s' "$masked" | grep -Eq '>[>|]?[[:space:]]*["'"'"']?[^[:space:];&|]*\.research/lab/checks'; then
     deny "a redirect into .research/lab/checks"
 fi
@@ -221,7 +338,11 @@ scan() {
     while IFS= read -r part; do
         # After xargs, the paths come from an earlier part of the command.
         named=$part
-        printf '%s' "$part" | grep -Eq '(^|[[:space:]])xargs([[:space:]]|$)' && named=$masked
+        is_xargs=0
+        if printf '%s' "$part" | grep -Eq '(^|[[:space:]])xargs([[:space:]]|$)'; then
+            named=$masked
+            is_xargs=1
+        fi
         # Drop wrappers before the command word.
         words=$(printf '%s' "$part" | sed -E 's/^[[:space:](!{]+//')
         i=0
@@ -295,22 +416,40 @@ scan() {
                 continue ;;
             *) continue ;;
         esac
-        names_runs "$named" "$dir" && { echo "$verb"; break; }
+        if names_runs "$named" "$dir"; then
+            if [ "$is_xargs" = 0 ] && { [ "$verb" = rm ] || [ "$verb" = unlink ]; } \
+                && all_untracked_runs_matching_origin "$dir" "$@"; then
+                continue
+            fi
+            echo "$verb"
+            break
+        fi
         case "$verb" in
             rm | rmdir | "git rm")
+                end_opts=0
                 for w in "$@"; do
-                    case "$w" in -*) continue ;; esac
+                    if [ "$end_opts" = 0 ]; then
+                        case "$w" in
+                            --) end_opts=1; continue ;;
+                            -*) continue ;;
+                        esac
+                    fi
                     p=$(abs "$w" "$dir")
                     # A glob is expanded here as the shell would; no field splitting.
                     set +f
                     old_ifs=$IFS
                     IFS=
                     for e in $p; do
+                        IFS=$old_ifs
+                        set -f
                         if holds_runs "$e"; then
                             if [ "$verb" != "git rm" ] && is_scratch_dir "$d" && is_scratch_dir "$run_dir"; then
                                 continue
                             fi
-                            IFS=$old_ifs
+                            if [ "$verb" = rm ] && [ "$is_xargs" = 0 ] && [ -z "$d" ] \
+                                && all_untracked_runs_matching_origin "$dir" "$@"; then
+                                break 2
+                            fi
                             echo "$verb $w"
                             break 3
                         fi
