@@ -1262,7 +1262,7 @@ impl IntervalSide {
     fn side(self) -> Side {
         Side {
             n: self.n,
-            rate: (self.new_units > 0).then(|| self.findings as f64 / self.new_units as f64),
+            rate: (self.new_units > 0).then_some(self.findings as f64 / self.new_units as f64),
             findings: Some(self.findings),
             new_units: Some(self.new_units),
             ..Side::default()
@@ -1392,7 +1392,7 @@ fn indicator_side(values: &[f64]) -> Side {
         n: values.len(),
         sessions: None,
         positives: Some(positives),
-        rate: (!values.is_empty()).then(|| positives as f64 / values.len() as f64),
+        rate: (!values.is_empty()).then_some(positives as f64 / values.len() as f64),
         mean: None,
         median: None,
         findings: None,
