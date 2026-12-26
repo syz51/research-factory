@@ -65,7 +65,7 @@ States are strings from `[lab.archive] statuses` (`src/config.rs:224`).
 | An inactive status names `superseded_by` or `withdrawn_reason` | `inactive-without-reason` (`src/archive/meta_rules.rs:278`) | By design: a superseded record that names no successor is caught only through `reason_statuses`. |
 | `supersedes` and `superseded_by` agree | `supersession-mismatch`, `superseded-but-active` (`src/archive/rules.rs:274-304`) | None |
 | A terminal status never changes | `status-reversed`, git seal only (`src/archive/gitseal.rs:756`) | None |
-| Any other move | not enforced | Confirmed (probe): `accepted` to `proposed` and `rejected` to `accepted` pass. Masters seals `rejected` but does not make it terminal. The lab guard is research-factory-434. Whether `rejected` is terminal in masters is the owner's decision, research-factory-501 (ask open). |
+| Any other move | not enforced | Confirmed (probe): `accepted` to `proposed` and `rejected` to `accepted` pass. Masters seals `rejected` but does not make it terminal. The lab guard is research-factory-434. By the owner's decision of 2026-11-18 (research-factory-501), `rejected` stays non-terminal in masters: a rejected record may return to `accepted` in place. |
 
 The draft, final and appended states of model 2 belong to the seal (2.3), not to `status`.
 `amends` and `amended_by` are a relation (`amendment-mismatch`, `src/archive/meta_rules.rs:325`), not a state. research-factory-207 added the rule and research-factory-200 the graph edge.
@@ -576,7 +576,7 @@ Rows 21, 24, 30 and 31 describe machines outside the research-factory-414 audit 
 
 | # | Machine | Section | Status |
 |---|---|---|---|
-| 1 | Record status moves | 2.1 | Fixed by research-factory-207 for terminal statuses. Other moves are free: research-factory-434 (lab guard), research-factory-501 (`rejected` in masters; owner's decision, ask open). |
+| 1 | Record status moves | 2.1 | Fixed by research-factory-207 for terminal statuses. Other moves are free: research-factory-434 (lab guard), research-factory-501 (`rejected` stays non-terminal in masters, by the owner's decision). |
 | 2 | Partial supersession (`amends`) | 2.1 | Fixed by research-factory-207, research-factory-200. |
 | 3 | Numbered id reservation | 2.2 | Fixed by research-factory-207. Lock with no time limit: research-factory-430. Silent reset of a reserved-ids file: research-factory-431. |
 | 4 | Follow-up folder metadata | 2.2 | Fixed by research-factory-189, research-factory-193. |
