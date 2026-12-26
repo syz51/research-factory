@@ -96,7 +96,8 @@ fn fix(rule: &str) -> Option<(Stage, &'static str)> {
         "index-stale" | "index-missing" => (Links, "run `lab archive index`"),
         "similar-record" => (
             Links,
-            "extend or link the record on the same topic, or keep both on purpose",
+            "extend or link each matched record (Markdown link or front-matter relation), or list \
+             its id or path in `distinct_from` front matter to keep both on purpose",
         ),
         "similar-skipped" => (
             Links,

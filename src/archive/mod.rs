@@ -683,9 +683,12 @@ fn similar_problems(spec: &Spec) -> Vec<Problem> {
             Err(e) => similar::Outcome::Skipped(e),
         };
         match outcome {
-            similar::Outcome::Found(found) if found.is_empty() => {}
             similar::Outcome::Found(found) => {
-                let names: Vec<String> = found
+                let remaining = unacknowledged_similar(spec, path, found);
+                if remaining.is_empty() {
+                    continue;
+                }
+                let names: Vec<String> = remaining
                     .iter()
                     .map(|s| s.id.clone().unwrap_or_else(|| s.path.clone()))
                     .collect();
@@ -694,7 +697,9 @@ fn similar_problems(spec: &Spec) -> Vec<Problem> {
                     Severity::Warn,
                     path,
                     format!(
-                        "a new record on the same topic as {}: extend or link one of them, or keep both on purpose",
+                        "a new record on the same topic as {}: extend or link each matched \
+                         record (Markdown link or front-matter relation), or list its id or \
+                         path in `distinct_from` front matter to keep both on purpose",
                         names.join(", ")
                     ),
                 ));
@@ -708,6 +713,80 @@ fn similar_problems(spec: &Spec) -> Vec<Problem> {
         }
     }
     problems
+}
+
+/// Drops `similar` matches that the new record at `path` already links
+/// (via a Markdown link or a front-matter relation) or keeps separate on
+/// purpose (`distinct_from` front matter).
+fn unacknowledged_similar(
+    spec: &Spec,
+    path: &str,
+    found: Vec<crate::search::similar::Similar>,
+) -> Vec<crate::search::similar::Similar> {
+    if found.is_empty() {
+        return found;
+    }
+    let Ok(bytes) = std::fs::read(spec.root().join(path)) else {
+        return found;
+    };
+    let meta = spec.meta_of(path, &bytes);
+    let split = front::split(&bytes);
+    let doc = markdown::parse(&String::from_utf8_lossy(split.body), split.body_line);
+    let dir = path.rsplit_once('/').map_or("", |(d, _)| d);
+
+    let mut linked_paths: HashSet<String> = HashSet::new();
+    for link in &doc.links {
+        if let rules::Target::There { rel: Some(rel), .. } =
+            rules::resolve(spec.root(), dir, &link.dest)
+        {
+            linked_paths.insert(rel);
+        }
+    }
+
+    let related_ids: HashSet<String> = [
+        &meta.supersedes,
+        &meta.superseded_by,
+        &meta.amends,
+        &meta.amended_by,
+        &meta.decisions,
+        &meta.evidence,
+        &meta.distinct_from,
+    ]
+    .into_iter()
+    .flatten()
+    .map(|s| s.to_ascii_lowercase())
+    .collect();
+
+    let mut related_paths: HashSet<String> = HashSet::new();
+    for entry in meta.evidence.iter().chain(meta.distinct_from.iter()) {
+        related_paths.insert(entry.clone());
+        for base in ["", dir] {
+            if let rules::Target::There { rel: Some(rel), .. } =
+                rules::resolve(spec.root(), base, entry)
+            {
+                related_paths.insert(rel);
+            }
+        }
+    }
+
+    let matches_path = |set: &HashSet<String>, target: &str| {
+        set.contains(target)
+            || target
+                .strip_suffix("/README.md")
+                .is_some_and(|folder| set.contains(folder))
+    };
+
+    found
+        .into_iter()
+        .filter(|s| {
+            let by_link = matches_path(&linked_paths, &s.path);
+            let by_id =
+                s.id.as_deref()
+                    .is_some_and(|id| related_ids.contains(&id.to_ascii_lowercase()));
+            let by_path = matches_path(&related_paths, &s.path);
+            !(by_link || by_id || by_path)
+        })
+        .collect()
 }
 
 /// The first record of each path (a file can belong to several indexes).

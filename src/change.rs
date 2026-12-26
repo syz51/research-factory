@@ -29,6 +29,9 @@ pub struct New<'r> {
 pub struct Classes<'r> {
     /// Errors and warnings in files the change touches: these fail.
     pub gated: Vec<New<'r>>,
+    /// `lab:untracked-link` warnings in files that are themselves untracked:
+    /// listed without failing the gate, since both files land together.
+    pub untracked_link: Vec<New<'r>>,
     /// Errors and warnings there that the baseline accepts.
     pub accepted: Vec<New<'r>>,
     /// Info findings in files the change touches.
@@ -80,6 +83,7 @@ enum BaseRun {
         branch: String,
         base: String,
         changed: BTreeSet<String>,
+        untracked: BTreeSet<String>,
         /// `None` when the merge base has no project root. Its error is
         /// reported only when a check of the work tree ran to completion.
         ran: Result<Option<crate::check::Ran>, String>,
@@ -109,10 +113,10 @@ fn base_run(project: &Project, only: &[String]) -> Result<BaseRun, String> {
         )));
     };
     let state = project.state_dir.strip_prefix(root).ok();
-    let changed: BTreeSet<String> = crate::worktree::changed_since(root, &base)?
-        .into_iter()
-        .filter(|p| state.is_none_or(|s| !Path::new(p).starts_with(s)))
-        .collect();
+    let keep = |p: &String| state.is_none_or(|s| !Path::new(p).starts_with(s));
+    let found = crate::worktree::changed_since(root, &base)?;
+    let changed: BTreeSet<String> = found.all.into_iter().filter(keep).collect();
+    let untracked: BTreeSet<String> = found.untracked.into_iter().filter(keep).collect();
     if changed.is_empty() {
         return Ok(BaseRun::Unchanged { branch, base });
     }
@@ -122,6 +126,7 @@ fn base_run(project: &Project, only: &[String]) -> Result<BaseRun, String> {
         branch,
         base,
         changed,
+        untracked,
         ran,
     })
 }
@@ -142,15 +147,16 @@ pub fn compare<'r>(
             "the project is not in a git repository with a commit".into(),
         ));
     }
-    let (branch, base, changed, at_base) = match base.0? {
+    let (branch, base, changed, untracked, at_base) = match base.0? {
         BaseRun::Skipped(reason) => return Ok(Outcome::Skipped(reason)),
         BaseRun::Unchanged { branch, base } => return Ok(Outcome::Unchanged { branch, base }),
         BaseRun::Ran {
             branch,
             base,
             changed,
+            untracked,
             ran,
-        } => (branch, base, changed, ran),
+        } => (branch, base, changed, untracked, ran),
     };
     let ran_now: Vec<&str> = run
         .header
@@ -242,6 +248,8 @@ pub fn compare<'r>(
             .is_some_and(|d| !d.new.contains(&n.item.fingerprint))
         {
             &mut classes.accepted
+        } else if is_untracked_link_in_untracked(&n, &untracked) {
+            &mut classes.untracked_link
         } else {
             &mut classes.gated
         };
@@ -254,6 +262,17 @@ pub fn compare<'r>(
         new: classes,
         no_base,
     }))
+}
+
+/// Whether `n` is a `lab:untracked-link` warning emitted for an untracked
+/// linking file.
+fn is_untracked_link_in_untracked(n: &New, untracked: &BTreeSet<String>) -> bool {
+    let f = &n.item.finding;
+    f.tool == "lab"
+        && f.rule == "untracked-link"
+        && f.severity == Severity::Warn
+        && !n.files.is_empty()
+        && n.files.iter().all(|p| untracked.contains(p))
 }
 
 /// A commit's short form for messages.
