@@ -397,3 +397,134 @@ id_from = '^(D\d+)-'
         "{text}"
     );
 }
+
+#[test]
+fn new_only_untracked_links_pass_between_untracked_files_and_fail_from_tracked_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let ceiling = dir.path();
+    let tmp = &ceiling.join("tmp");
+    let d = &ceiling.join("repo");
+    std::fs::create_dir_all(tmp).unwrap();
+    std::fs::create_dir_all(d.join("docs")).unwrap();
+    git(d, ceiling, &["init", "-q", "-b", "main"]);
+    let lab_bin = env!("CARGO_BIN_EXE_lab");
+    write(
+        d,
+        "research.toml",
+        &format!(
+            r#"[project]
+name = "demo"
+timezone = "UTC"
+
+[lab.archive]
+links = ["docs/*.md"]
+
+[[lab.checks]]
+name = "archive"
+run = ["{lab_bin}", "archive", "check", "--format", "jsonl"]
+"#
+        ),
+    );
+    write(d, ".gitignore", ".research/\n");
+    write(d, "docs/tracked.md", "# Tracked\n");
+    git(d, ceiling, &["add", "-A"]);
+    git(d, ceiling, &["commit", "-qm", "base"]);
+
+    // 1. Two new untracked notes that link each other pass `lab check --new-only`
+    // while still listing both untracked-link warnings and the `git add -N <path>` hint.
+    write(d, "docs/a.md", "# A\n\n[b](b.md)\n");
+    write(d, "docs/b.md", "# B\n\n[a](a.md)\n");
+    let out = lab(d, ceiling, tmp, &["check", "--new-only"]);
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(0), "{text}{}", stderr(&out));
+    assert!(
+        text.contains("2 untracked-link warning(s) in untracked files (not gated"),
+        "{text}"
+    );
+    assert!(
+        text.contains("docs/a.md:3 warn lab:untracked-link: links to `b.md`")
+            && text.contains("docs/b.md:3 warn lab:untracked-link: links to `a.md`")
+            && text.contains("`git add -N <path>`"),
+        "{text}"
+    );
+    assert!(!text.contains("Fix them."), "{text}");
+
+    // 2. An untracked note linking a missing file still fails `lab check --new-only`.
+    write(d, "docs/a.md", "# A\n\n[b](b.md)\n[missing](missing.md)\n");
+    let out = lab(d, ceiling, tmp, &["check", "--new-only"]);
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(1), "{text}{}", stderr(&out));
+    assert!(
+        text.contains("docs/a.md:4 error lab:broken-link: links to `missing.md`"),
+        "{text}"
+    );
+    write(d, "docs/a.md", "# A\n\n[b](b.md)\n");
+
+    // 3. A tracked note linking an untracked file fails `lab check --new-only`.
+    write(d, "docs/tracked.md", "# Tracked\n\n[b](b.md)\n");
+    let out = lab(d, ceiling, tmp, &["check", "--new-only"]);
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(1), "{text}{}", stderr(&out));
+    assert!(
+        text.contains(
+            "1 error(s) or warning(s) the change adds to the files it touches:\n\
+             docs/tracked.md:3 warn lab:untracked-link: links to `b.md`"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains("2 untracked-link warning(s) in untracked files"),
+        "{text}"
+    );
+    write(d, "docs/tracked.md", "# Tracked\n");
+
+    // 4. A committed note linking a missing file fails `lab check --new-only`.
+    git(d, ceiling, &["switch", "-qc", "feat"]);
+    write(d, "docs/tracked.md", "# Tracked\n\n[missing](missing.md)\n");
+    git(d, ceiling, &["commit", "-qam", "broken"]);
+    let out = lab(d, ceiling, tmp, &["check", "--new-only"]);
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(1), "{text}{}", stderr(&out));
+    assert!(
+        text.contains("docs/tracked.md:3 error lab:broken-link: links to `missing.md`"),
+        "{text}"
+    );
+    write(d, "docs/tracked.md", "# Tracked\n");
+    git(d, ceiling, &["commit", "-qam", "fix broken"]);
+
+    // 5. Marking only one new file with `git add -N` makes it tracked, so its
+    // link to the still-untracked file fails the gate.
+    git(d, ceiling, &["add", "-N", "docs/a.md"]);
+    let out = lab(d, ceiling, tmp, &["check", "--new-only"]);
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(1), "{text}{}", stderr(&out));
+    assert!(
+        text.contains(
+            "1 error(s) or warning(s) the change adds to the files it touches:\n\
+             docs/a.md:3 warn lab:untracked-link: links to `b.md`"
+        ),
+        "{text}"
+    );
+
+    // 6. Marking the second new file with `git add -N` too clears every warning.
+    git(d, ceiling, &["add", "-N", "docs/b.md"]);
+    let out = lab(d, ceiling, tmp, &["check", "--new-only"]);
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(0), "{text}{}", stderr(&out));
+    assert!(!text.contains("untracked-link"), "{text}");
+
+    // 7. Committing one note while leaving its target untracked fails on the next check.
+    git(d, ceiling, &["reset", "-q", "HEAD", "docs/b.md"]);
+    git(d, ceiling, &["add", "docs/a.md"]);
+    git(d, ceiling, &["commit", "-qm", "commit a without b"]);
+    let out = lab(d, ceiling, tmp, &["check", "--new-only"]);
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(1), "{text}{}", stderr(&out));
+    assert!(
+        text.contains(
+            "1 error(s) or warning(s) the change adds to the files it touches:\n\
+             docs/a.md:3 warn lab:untracked-link: links to `b.md`"
+        ),
+        "{text}"
+    );
+}
