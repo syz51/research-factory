@@ -340,7 +340,7 @@ pub fn measurements(
             let _ = write!(
                 out,
                 "Last measured {} ({}).",
-                t.to_zoned(tz.clone()).strftime("%Y-%m-%d %H:%M"),
+                t.to_zoned_datetime(tz.clone()).strftime("%Y-%m-%d %H:%M"),
                 age(since)
             );
             if since.as_hours() >= LOOP_STALE_HOURS {

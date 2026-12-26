@@ -129,7 +129,11 @@ impl Decisions {
 
 /// The start of `since` in the project's time zone.
 fn start_of(project: &Project, since: Option<jiff::civil::Date>) -> Option<Timestamp> {
-    since.and_then(|d| d.to_zoned(project.tz.clone()).ok().map(|z| z.timestamp()))
+    since.and_then(|d| {
+        d.to_zoned_datetime(project.tz.clone())
+            .ok()
+            .map(|z| z.timestamp())
+    })
 }
 
 fn proposals(project: &Project, since: Option<Timestamp>) -> Result<Vec<Missed>, String> {

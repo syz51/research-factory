@@ -1892,7 +1892,7 @@ mod tests {
     fn utc_date(s: &str) -> Option<jiff::civil::Date> {
         s.parse::<jiff::Timestamp>()
             .ok()
-            .map(|t| t.to_zoned(jiff::tz::TimeZone::UTC).date())
+            .map(|t| t.to_zoned_datetime(jiff::tz::TimeZone::UTC).date())
     }
 
     fn session(source: &str, role: &str, id: &str, start: &str, extra: &str) -> Session {
