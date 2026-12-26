@@ -310,7 +310,13 @@ fn check_runs_record_the_commit_and_a_dirty_work_tree() {
     std::fs::write(d.join("new.md"), "untracked text").unwrap();
     assert_eq!(check_header(d, ceiling)["dirty"], true, "an untracked file");
     std::fs::remove_file(d.join("new.md")).unwrap();
-    std::fs::write(d.join("f.jsonl"), "\n").unwrap();
+    // Change findings too so the tracked-change dirty run is not deduplicated
+    // against the untracked-file dirty run on the same commit.
+    std::fs::write(
+        d.join("f.jsonl"),
+        ERR.replace("\"error\"", "\"warn\"") + "\n",
+    )
+    .unwrap();
     assert_eq!(check_header(d, ceiling)["dirty"], true, "a tracked change");
 
     // An ignored project root lists no changes, but no commit holds its files.
@@ -456,9 +462,168 @@ fn a_check_of_a_committed_run_s_head_stores_no_run() {
     assert!(new.is_empty(), "{}{}", stdout(&out), stderr(&out));
     std::fs::write(d.join("doc.md"), "edited\n").unwrap();
     let (_, new) = check_stores(d, ceiling, &[]);
-    assert_eq!(new.len(), 1, "a dirty run");
-    let (_, new) = check_stores(d, ceiling, &[]);
-    assert_eq!(new.len(), 1, "a dirty run, again");
+    assert_eq!(new.len(), 1, "first dirty run is stored");
+    let (out, new) = check_stores(d, ceiling, &[]);
+    assert!(new.is_empty(), "identical back-to-back dirty run: {new:?}");
+    assert!(stdout(&out).contains("not stored: "), "{}", stdout(&out));
+}
+
+#[test]
+fn dirty_runs_deduplicate_and_do_not_block_clean_repeats() {
+    let measure = |n: usize| -> String {
+        let keys: Vec<String> = (1..=n).map(|k| format!("{k:016x}")).collect();
+        serde_json::json!({
+            "schema": "rf.measure/1",
+            "tool": "claimcheck",
+            "unit": "citing-sentence",
+            "count": n,
+            "keys": keys,
+        })
+        .to_string()
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let ceiling = dir.path();
+    let d = &ceiling.join("repo");
+    std::fs::create_dir_all(d).unwrap();
+    assert!(lab(d, &["init", "--name", "demo"]).status.success());
+    let mut cfg = std::fs::read_to_string(d.join("research.toml")).unwrap();
+    cfg += "\n[[lab.checks]]\nname = \"claims\"\n\
+            run = [\"sh\", \"-c\", \"cat f.jsonl; cat m.jsonl; test -s f.jsonl && grep -q '\\\"severity\\\":\\\"error\\\"' f.jsonl && exit 1; exit 0\"]\n\
+            version = [\"cat\", \"v.txt\"]\n";
+    std::fs::write(d.join("research.toml"), cfg).unwrap();
+    std::fs::write(d.join(".gitignore"), "f.jsonl\nm.jsonl\nv.txt\n").unwrap();
+    std::fs::write(d.join("f.jsonl"), "").unwrap();
+    std::fs::write(d.join("m.jsonl"), measure(3) + "\n").unwrap();
+    std::fs::write(d.join("v.txt"), "1.0\n").unwrap();
+    std::fs::write(d.join("doc.md"), "text\n").unwrap();
+    git(d, ceiling, &["init", "-q"]);
+    git(d, ceiling, &["add", "-A"]);
+    git(d, ceiling, &["commit", "-qm", "initial text"]);
+
+    // 1. Store and commit a clean run (which retains `measure.keys`).
+    let (out, clean_runs) = check_stores(d, ceiling, &[]);
+    assert_eq!(
+        (out.status.code(), clean_runs.len()),
+        (Some(0), 1),
+        "{}{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let clean_text = std::fs::read_to_string(&clean_runs[0]).unwrap();
+    assert!(clean_text.contains("\"keys\""), "{clean_text}");
+    git(d, ceiling, &["add", ".research/lab/checks"]);
+    git(d, ceiling, &["commit", "-qm", "commit clean run"]);
+
+    // 2. Dirty the worktree: first dirty run is stored (with `measure.keys` stripped).
+    std::fs::write(d.join("doc.md"), "uncommitted edit\n").unwrap();
+    let (out, dirty_runs) = check_stores(d, ceiling, &[]);
+    assert_eq!(
+        (out.status.code(), dirty_runs.len()),
+        (Some(0), 1),
+        "{}{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let dirty_text = std::fs::read_to_string(&dirty_runs[0]).unwrap();
+    assert!(!dirty_text.contains("\"keys\""), "{dirty_text}");
+    let dirty_header: serde_json::Value =
+        serde_json::from_str(dirty_text.lines().next().unwrap()).unwrap();
+    assert_eq!(dirty_header["dirty"], true, "{dirty_header}");
+
+    // 3. Back-to-back check on the unchanged dirty tree prints `not stored`
+    // even though the checker emits `measure.keys` (stripped from the stored dirty run).
+    let (out, new) = check_stores(d, ceiling, &[]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    assert!(new.is_empty(), "{new:?}");
+    assert!(stdout(&out).contains("not stored"), "{}", stdout(&out));
+
+    // Info-only differences on the dirty tree are also not stored.
+    let info = ERR.replace("\"error\"", "\"info\"");
+    std::fs::write(d.join("f.jsonl"), format!("{info}\n")).unwrap();
+    let (out, new) = check_stores(d, ceiling, &[]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    assert!(new.is_empty(), "{new:?}");
+    assert!(
+        stdout(&out).contains("not stored") && stdout(&out).contains("1 info finding(s) differ"),
+        "{}",
+        stdout(&out)
+    );
+
+    // Changing measure count, error/warning findings, or checker version on the
+    // dirty tree stores a new dirty run.
+    std::fs::write(d.join("f.jsonl"), "").unwrap();
+    std::fs::write(d.join("m.jsonl"), measure(4) + "\n").unwrap();
+    let (out, new) = check_stores(d, ceiling, &[]);
+    assert_eq!((out.status.code(), new.len()), (Some(0), 1));
+    std::fs::write(d.join("m.jsonl"), measure(3) + "\n").unwrap();
+    let warn = ERR.replace("\"error\"", "\"warn\"");
+    std::fs::write(d.join("f.jsonl"), format!("{warn}\n")).unwrap();
+    let (out, new) = check_stores(d, ceiling, &[]);
+    assert_eq!((out.status.code(), new.len()), (Some(0), 1));
+    std::fs::write(d.join("f.jsonl"), errors(&[1])).unwrap();
+    let (out, new) = check_stores(d, ceiling, &[]);
+    assert_eq!((out.status.code(), new.len()), (Some(1), 1));
+    std::fs::write(d.join("v.txt"), "2.0\n").unwrap();
+    let (out, new) = check_stores(d, ceiling, &[]);
+    assert_eq!((out.status.code(), new.len()), (Some(1), 1));
+    // A dirty run on another local day is also stored.
+    let text = std::fs::read_to_string(&new[0]).unwrap();
+    let (hdr, rest) = text.split_once('\n').unwrap();
+    let mut val: serde_json::Value = serde_json::from_str(hdr).unwrap();
+    val["at"] = "2000-01-01T12:00:00Z".into();
+    std::fs::write(&new[0], format!("{val}\n{rest}")).unwrap();
+    let (out, new) = check_stores(d, ceiling, &[]);
+    assert_eq!((out.status.code(), new.len()), (Some(1), 1));
+
+    // 4. Revert checked text and commit the dirty runs so the newest stored run
+    // on HEAD has `dirty: true`, while checked text matches the earlier clean run.
+    std::fs::write(d.join("doc.md"), "text\n").unwrap();
+    std::fs::write(d.join("f.jsonl"), "").unwrap();
+    std::fs::write(d.join("v.txt"), "1.0\n").unwrap();
+    git(d, ceiling, &["add", ".research/lab/checks"]);
+    git(d, ceiling, &["commit", "-qm", "commit dirty runs"]);
+
+    // A subsequent clean run on the same text/day scans past the dirty runs to
+    // the clean run and prints `not stored`.
+    let (out, new) = check_stores(d, ceiling, &[]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    assert!(new.is_empty(), "{new:?}");
+    assert!(stdout(&out).contains("not stored"), "{}", stdout(&out));
+
+    // 5. Commit new text: a clean run is stored, and a subsequent dirty run is
+    // stored (never deduplicated against the clean run or earlier dirty runs).
+    std::fs::write(d.join("doc.md"), "new committed text\n").unwrap();
+    git(d, ceiling, &["commit", "-qam", "new text"]);
+    let (out, new) = check_stores(d, ceiling, &[]);
+    assert_eq!((out.status.code(), new.len()), (Some(0), 1));
+    std::fs::write(d.join("doc.md"), "dirty again\n").unwrap();
+    let (out, new) = check_stores(d, ceiling, &[]);
+    assert_eq!((out.status.code(), new.len()), (Some(0), 1));
+
+    // 6. Advancing HEAD while still dirty stores a new dirty run (different commit).
+    std::fs::write(d.join("other.md"), "other\n").unwrap();
+    git(d, ceiling, &["add", "other.md"]);
+    git(d, ceiling, &["commit", "-qm", "other file"]);
+    let (out, new) = check_stores(d, ceiling, &[]);
+    assert_eq!((out.status.code(), new.len()), (Some(0), 1));
 }
 
 #[test]
