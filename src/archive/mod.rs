@@ -627,6 +627,22 @@ fn problems(project: &Project, spec: &Spec) -> Result<Vec<rules::Problem>, Strin
             format!("stale derivative: {why}"),
         ));
     }
+    let unindexed = crate::search::unindexed_texts(project).unwrap_or_else(|e| {
+        eprintln!("lab: unindexed texts not checked: {e}");
+        Vec::new()
+    });
+    for t in unindexed {
+        problems.push(rules::Problem::new(
+            "unindexed-text",
+            Severity::Info,
+            &t.path,
+            format!(
+                "attached text of ref:{} is left out of `texts` search because {} is preferred \
+                 for the same part; set `part` in the registry to index it separately",
+                t.key, t.preferred
+            ),
+        ));
+    }
     Ok(problems)
 }
 
@@ -813,9 +829,7 @@ pub fn next(
     let id = if reserve || peek || spec.cfg.model >= 2 {
         reserve::reserve(&spec, config, prefix, width, !peek)?
     } else {
-        let mut ids = reserve::ids(&spec)?;
-        ids.extend(reserve::elsewhere(&spec, config)?);
-        index::next_id(ids.iter().map(String::as_str), prefix, width)
+        reserve::next_unreserved(&spec, config, prefix, width)?
     };
     match id {
         Some(id) => {
@@ -829,6 +843,19 @@ pub fn next(
             Ok(ExitCode::from(1))
         }
     }
+}
+
+/// `lab archive next --reset [PREFIX]`: clears stored reservations for one
+/// prefix or all prefixes without reserving a new number.
+pub fn reset_reservations(
+    project: &Project,
+    config: Option<&Path>,
+    prefix: Option<&str>,
+) -> Result<ExitCode, String> {
+    let spec = Spec::new(project)?;
+    let message = reserve::reset(&spec, config, prefix)?;
+    println!("{message}");
+    Ok(ExitCode::SUCCESS)
 }
 
 /// A heading-derived title without a leading copy of the record's id, as in

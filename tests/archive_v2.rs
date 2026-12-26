@@ -1130,7 +1130,14 @@ fn done_fails_only_on_findings_outside_the_baseline() {
         text.contains(&format!("error sealed-edited {D001}")),
         "{text}"
     );
-    assert!(text.contains("  fix: restore the sealed text"), "{text}");
+    assert!(
+        text.contains(
+            "  fix: restore the sealed text and append a dated correction; or record the edit in \
+             [[lab.archive.accepted_edit]] (git seal) or with \
+             `lab archive seal --accept <path> --note \"<why>\"` (manifest)"
+        ),
+        "{text}"
+    );
     assert!(text.contains("Stopped at `sealed`"), "{text}");
 }
 
@@ -1817,5 +1824,228 @@ fn renumber_keeps_a_name_with_a_longer_id_and_names_config_entries() {
         ),
         "{}",
         stdout(&out)
+    );
+}
+
+#[test]
+fn next_recovers_after_temporary_high_worktree_record_is_removed() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path().join("main");
+    std::fs::create_dir(&d).unwrap();
+    archive(&d, CONFIG);
+    let wt_worker = dir.path().join("wt-worker");
+    let wt_temp = dir.path().join("wt-temp");
+    git(
+        &d,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "worker",
+            wt_worker.to_str().unwrap(),
+        ],
+    );
+    git(
+        &d,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "temp",
+            wt_temp.to_str().unwrap(),
+        ],
+    );
+
+    let next = |dir: &Path, args: &[&str]| {
+        let mut all = vec!["archive", "next", "D"];
+        all.extend_from_slice(args);
+        let out = lab(dir, &all);
+        assert!(out.status.success(), "{}", stderr(&out));
+        (stdout(&out).trim().to_string(), stderr(&out))
+    };
+
+    // An active worker takes D003 before a provisional high-numbered draft appears.
+    assert_eq!(next(&wt_worker, &[]).0, "D003");
+
+    // Another worktree temporarily holds a provisional D905 draft.
+    write(
+        &wt_temp,
+        "docs/decisions/D905-provisional.md",
+        "# Provisional\n",
+    );
+    let (id, err) = next(&d, &[]);
+    assert_eq!(id, "D906");
+    assert!(
+        err.contains("warning:") && err.contains("D905") && err.contains("wt-temp"),
+        "expected jump warning naming wt-temp and D905, got: {err}"
+    );
+
+    // Once the temporary draft is removed, sequential IDs resume immediately
+    // even while the checkout that took D906 is still alive, and D003 held by
+    // wt-worker is still protected.
+    std::fs::remove_file(wt_temp.join("docs/decisions/D905-provisional.md")).unwrap();
+    assert_eq!(next(&d, &["--peek"]).0, "D004");
+    assert_eq!(next(&d, &[]).0, "D004");
+    assert_eq!(next(&d, &[]).0, "D005");
+
+    // Removing wt-worker prunes its unmaterialized D003 reservation immediately.
+    git(
+        &d,
+        &["worktree", "remove", "--force", wt_worker.to_str().unwrap()],
+    );
+    assert_eq!(next(&d, &["--peek"]).0, "D003");
+
+    // Also verify a reservation taken inside a removed worktree disappears from disk.
+    write(&wt_temp, "docs/decisions/D920-draft.md", "# Draft\n");
+    assert_eq!(next(&wt_temp, &[]).0, "D921");
+    git(
+        &d,
+        &["worktree", "remove", "--force", wt_temp.to_str().unwrap()],
+    );
+    assert_eq!(next(&d, &[]).0, "D003");
+    let raw = read(&d, ".research/lab/archive-reserved.json");
+    assert!(
+        !raw.contains("921"),
+        "dead worktree reservation stayed: {raw}"
+    );
+
+    // Once D003 is written on disk, its reservation is pruned on the next call.
+    write(&d, "docs/decisions/D003-third.md", "# Third\n");
+    assert_eq!(next(&d, &[]).0, "D006");
+    let raw = read(&d, ".research/lab/archive-reserved.json");
+    assert!(
+        !raw.contains("\"number\": 3"),
+        "materialized reservation stayed: {raw}"
+    );
+
+    // `--reset` from a linked worktree clears the main checkout's reservations.
+    let wt_reset = dir.path().join("wt-reset");
+    git(
+        &d,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "reset-wt",
+            wt_reset.to_str().unwrap(),
+        ],
+    );
+    let out = lab(&wt_reset, &["archive", "next", "D", "--reset"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(stdout(&out).trim(), "reset reservations for D (next: D004)");
+    assert_eq!(next(&d, &["--peek"]).0, "D004");
+}
+
+#[test]
+fn next_reset_reconciles_prefixes_and_recovers_from_legacy_v1_and_expiry() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let config = format!(
+        "{CONFIG}\n[[lab.archive.index]]\nname = \"findings\"\noutput = \"docs/findings/INDEX.md\"\ntitle = \"Findings\"\ninclude = [\"docs/findings/F*.md\"]\nid_from = '^(F\\d+)-'\nrequire = [\"id\", \"title\", \"status\"]\n"
+    );
+    archive(d, &config);
+    write(
+        d,
+        "docs/findings/F001-first.md",
+        &record("accepted", "2026-11-10", "kind: note\ntask: T-1\n", "First"),
+    );
+    write(
+        d,
+        "docs/findings/F002-second.md",
+        &record(
+            "accepted",
+            "2026-11-11",
+            "kind: note\ntask: T-2\n",
+            "Second",
+        ),
+    );
+    commit(d, "add findings");
+
+    // Legacy v1 state: F is latched far above live F002; D has a small recent gap.
+    write(
+        d,
+        ".research/lab/archive-reserved.json",
+        r#"{"schema":"rf.archive-reserved/1","series":{"D":{"max":4,"width":3},"F":{"max":906,"width":3}}}"#,
+    );
+
+    let peek_f = lab(d, &["archive", "next", "F", "--peek"]);
+    assert!(peek_f.status.success(), "{}", stderr(&peek_f));
+    assert_eq!(stdout(&peek_f).trim(), "F003");
+    assert!(
+        stderr(&peek_f).contains("warning:")
+            && stderr(&peek_f).contains("F906")
+            && stderr(&peek_f).contains("--reset F"),
+        "{}",
+        stderr(&peek_f)
+    );
+
+    // Recent small v1 gap for D is still respected until reset.
+    let peek_d = lab(d, &["archive", "next", "D", "--peek"]);
+    assert!(peek_d.status.success(), "{}", stderr(&peek_d));
+    assert_eq!(stdout(&peek_d).trim(), "D005");
+
+    // Resetting one prefix clears only that prefix without reserving a new id.
+    let reset_d = lab(d, &["archive", "next", "--reset", "D"]);
+    assert!(reset_d.status.success(), "{}", stderr(&reset_d));
+    assert_eq!(
+        stdout(&reset_d).trim(),
+        "reset reservations for D (next: D003)"
+    );
+    assert_eq!(
+        stdout(&lab(d, &["archive", "next", "D", "--peek"])).trim(),
+        "D003"
+    );
+
+    // Reserve both prefixes, then clear everything with `--reset` (no prefix).
+    assert_eq!(stdout(&lab(d, &["archive", "next", "D"])).trim(), "D003");
+    assert_eq!(stdout(&lab(d, &["archive", "next", "F"])).trim(), "F003");
+    assert_eq!(
+        stdout(&lab(d, &["archive", "next", "D", "--peek"])).trim(),
+        "D004"
+    );
+    assert_eq!(
+        stdout(&lab(d, &["archive", "next", "F", "--peek"])).trim(),
+        "F004"
+    );
+    let reset_all = lab(d, &["archive", "next", "--reset"]);
+    assert!(reset_all.status.success(), "{}", stderr(&reset_all));
+    assert_eq!(stdout(&reset_all).trim(), "reset reservations for D, F");
+    assert_eq!(
+        stdout(&lab(d, &["archive", "next", "D", "--peek"])).trim(),
+        "D003"
+    );
+    assert_eq!(
+        stdout(&lab(d, &["archive", "next", "F", "--peek"])).trim(),
+        "F003"
+    );
+
+    // Expired v2 reservations are automatically ignored and pruned.
+    write(
+        d,
+        ".research/lab/archive-reserved.json",
+        r#"{"schema":"rf.archive-reserved/2","series":{"D":{"width":3,"reservations":[{"number":3,"at":"2020-01-01T00:00:00Z"}]}}}"#,
+    );
+    assert_eq!(
+        stdout(&lab(d, &["archive", "next", "D", "--peek"])).trim(),
+        "D003"
+    );
+
+    // Accumulated active reservations far past live IDs emit a warning.
+    for expected in 3..=12 {
+        assert_eq!(
+            stdout(&lab(d, &["archive", "next", "D"])).trim(),
+            format!("D{expected:03}")
+        );
+    }
+    let jump = lab(d, &["archive", "next", "D", "--peek"]);
+    assert!(jump.status.success(), "{}", stderr(&jump));
+    assert_eq!(stdout(&jump).trim(), "D013");
+    assert!(
+        stderr(&jump).contains("warning:") && stderr(&jump).contains("--reset D"),
+        "{}",
+        stderr(&jump)
     );
 }

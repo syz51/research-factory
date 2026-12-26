@@ -73,7 +73,8 @@ fn fix(rule: &str) -> Option<(Stage, &'static str)> {
         "stale-kept-link" | "stale-allow" => (Links, "remove the entry from research.toml"),
         "untracked-link" => (
             Links,
-            "commit the target in the same commit as the link, or link a tracked file",
+            "commit the target in the same commit as the link, run `git add -N <path>` to mark \
+             a new file as part of the change, or link a tracked file",
         ),
         "ignored-link" => (
             Links,
@@ -85,6 +86,11 @@ fn fix(rule: &str) -> Option<(Stage, &'static str)> {
         "stale-derivative" => (
             Stage::Sources,
             "rebuild the structure file or paper card from the current text with `papers`, or delete it",
+        ),
+        "unindexed-text" => (
+            Stage::Sources,
+            "nothing if it is an alternate extraction of the indexed text; otherwise give each \
+             part a distinct `part` (or `origin`) in the registry",
         ),
         "kept-link" => (
             Links,
@@ -145,7 +151,8 @@ fn fix(rule: &str) -> Option<(Stage, &'static str)> {
         "sealed-edited" => (
             Sealed,
             "restore the sealed text and append a dated correction; or record the edit in \
-             [[lab.archive.accepted_edit]] (git seal) or with `lab archive seal --accept` (manifest)",
+             [[lab.archive.accepted_edit]] (git seal) or with \
+             `lab archive seal --accept <path> --note \"<why>\"` (manifest)",
         ),
         "sealed-missing" => (
             Sealed,
@@ -511,5 +518,20 @@ mod tests {
         for r in crate::rules::RULES {
             assert_eq!(fix(r.id).is_some(), !r.id.starts_with("check-"), "{}", r.id);
         }
+    }
+
+    #[test]
+    fn sealed_edited_fix_includes_accept_args() {
+        let (_, hint) = fix("sealed-edited").expect("sealed-edited has a fix");
+        assert!(
+            hint.contains("`lab archive seal --accept <path> --note \"<why>\"`"),
+            "{hint}"
+        );
+    }
+
+    #[test]
+    fn untracked_link_fix_mentions_git_add_intent_to_add() {
+        let (_, hint) = fix("untracked-link").expect("untracked-link has a fix");
+        assert!(hint.contains("`git add -N <path>`"), "{hint}");
     }
 }

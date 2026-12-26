@@ -262,14 +262,245 @@ fn texts_hit_with_line_range_and_key_and_leave_out_the_references() {
     assert!(text.contains("ref:16"), "{text}");
     // The references section is not indexed.
     assert_eq!(json(d, &["--in", "texts", "zebrafish"])["state"], "zero");
-    // The structured extraction is preferred over the plain one.
-    assert_eq!(keys(&json(d, &["--in", "texts", "wallaby"])), ["15"]);
+    // The structured extraction is preferred over the plain one, and the left-out
+    // plain text is named in a notice on stderr and in JSON `info`.
+    let o = lab(d, &["search", "--json", "--in", "texts", "wallaby"]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    assert!(
+        stderr(&o).contains("sources/texts/15.txt"),
+        "expected left-out text notice on stderr: {}",
+        stderr(&o)
+    );
+    let report: Value = serde_json::from_str(&stdout(&o)).unwrap();
+    assert_eq!(report["state"], "hits");
+    assert_eq!(keys(&report), ["15"]);
+    assert!(
+        report["info"].to_string().contains("sources/texts/15.txt"),
+        "{report}"
+    );
     assert_eq!(json(d, &["--in", "texts", "kangaroo"])["state"], "zero");
     // Since 0.19.0 texts are searched by default.
     let plain = json(d, &["quantum", "annealing"]);
     assert!(
         hits(&plain).iter().any(|h| h["scope"] == "texts"),
         "{plain}"
+    );
+}
+
+#[test]
+fn multi_part_entry_indexes_every_part_text_and_names_left_out_alternates() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let lab_bin = env!("CARGO_BIN_EXE_lab");
+    write(
+        d,
+        "research.toml",
+        &format!(
+            r#"[project]
+name = "demo"
+
+[lab.archive]
+links = ["docs/**/*.md"]
+
+[[lab.checks]]
+name = "archive"
+run = [{lab_bin:?}, "archive", "check", "--format", "jsonl"]
+version = []
+"#
+        ),
+    );
+    write(d, "docs/notes.md", "# Notes\n\nEmpty.\n");
+
+    // 1. Entry with three part texts distinguished by `origin` (like Kanripo 卷 files).
+    write(
+        d,
+        "sources/texts/kr_000.txt",
+        "欽定四庫全書提要\n范家相撰\n",
+    );
+    write(d, "sources/texts/kr_003.txt", "國風關雎\n栁州府知府\n");
+    write(
+        d,
+        "sources/texts/kr_036.txt",
+        "劉向傳\n前後三十餘年年七十二卒\n",
+    );
+
+    // 2. Entry with three part texts sharing one origin, distinguished by `part`.
+    write(d, "sources/texts/split.raw.txt", "raw passage: alpharaw\n");
+    write(
+        d,
+        "sources/texts/split.main.txt",
+        "main passage: betamain\n",
+    );
+    write(d, "sources/texts/split.note.txt", "commentary: gammanote\n");
+
+    // 3. Entry with [plain, layout] sharing one origin: only layout is indexed
+    //    (no duplicate hits for shared words), and plain is named in notices.
+    write(
+        d,
+        "sources/texts/paper.plain.txt",
+        "quollshared quollplainonly\n",
+    );
+    write(
+        d,
+        "sources/texts/paper.layout.txt",
+        "quollshared quolllayoutonly\n",
+    );
+
+    // 4. Entry with two OCR runs (same origin, no extraction): only the first
+    //    is indexed (no duplicate hits), and the second is named in notices.
+    write(
+        d,
+        "sources/texts/ocr.first.txt",
+        "numbatshared numbatfirstonly\n",
+    );
+    write(
+        d,
+        "sources/texts/ocr.second.txt",
+        "numbatshared numbatsecondonly\n",
+    );
+
+    let entries = [
+        serde_json::json!({
+            "key": "kr2a0007",
+            "title": "前漢書",
+            "texts": [
+                {"path": "sources/texts/kr_000.txt", "origin": "https://example.org/KR2a0007_000.txt"},
+                {"path": "sources/texts/kr_003.txt", "origin": "https://example.org/KR2a0007_003.txt"},
+                {"path": "sources/texts/kr_036.txt", "origin": "https://example.org/KR2a0007_036.txt"},
+            ]
+        }),
+        serde_json::json!({
+            "key": "split-ed",
+            "title": "Split Edition",
+            "texts": [
+                {"path": "sources/texts/split.raw.txt", "origin": "https://example.org/split.txt", "part": "raw"},
+                {"path": "sources/texts/split.main.txt", "origin": "https://example.org/split.txt", "part": "main"},
+                {"path": "sources/texts/split.note.txt", "origin": "https://example.org/split.txt", "part": "note"},
+            ]
+        }),
+        serde_json::json!({
+            "key": "layout-paper",
+            "title": "Layout Paper",
+            "texts": [
+                {"path": "sources/texts/paper.plain.txt", "extraction": "plain", "origin": "https://example.org/paper.pdf"},
+                {"path": "sources/texts/paper.layout.txt", "extraction": "layout", "origin": "https://example.org/paper.pdf"},
+            ]
+        }),
+        serde_json::json!({
+            "key": "ocr-paper",
+            "title": "OCR Paper",
+            "texts": [
+                {"path": "sources/texts/ocr.first.txt", "origin": "https://example.org/ocr.pdf"},
+                {"path": "sources/texts/ocr.second.txt", "origin": "https://example.org/ocr.pdf"},
+            ]
+        }),
+    ];
+    let lines: Vec<String> = entries.iter().map(Value::to_string).collect();
+    write(d, "references.jsonl", &(lines.join("\n") + "\n"));
+
+    // All three origin-separated part texts are searchable with their own anchors.
+    for (q, expected_path) in [
+        ("范家相", "sources/texts/kr_000.txt"),
+        ("栁州府知府", "sources/texts/kr_003.txt"),
+        ("七十二卒", "sources/texts/kr_036.txt"),
+    ] {
+        let report = json(d, &["--in", "texts", q]);
+        assert_eq!(report["state"], "hits", "{q}: {report}");
+        assert_eq!(hits(&report).len(), 1, "{q}: {report}");
+        let hit = &hits(&report)[0];
+        assert_eq!(hit["key"], "kr2a0007");
+        assert_eq!(hit["path"], expected_path);
+        assert!(
+            hit["anchor"]
+                .as_str()
+                .unwrap()
+                .starts_with(&format!("{expected_path}#L")),
+            "{hit}"
+        );
+    }
+
+    // All three `part`-separated texts sharing an origin are searchable too.
+    for (q, expected_path, expected_part) in [
+        ("alpharaw", "sources/texts/split.raw.txt", "raw"),
+        ("betamain", "sources/texts/split.main.txt", "main"),
+        ("gammanote", "sources/texts/split.note.txt", "note"),
+    ] {
+        let report = json(d, &["--in", "texts", q]);
+        assert_eq!(report["state"], "hits", "{q}: {report}");
+        let hit = &hits(&report)[0];
+        assert_eq!(hit["key"], "split-ed");
+        assert_eq!(hit["path"], expected_path);
+        assert_eq!(hit["info"]["part"], expected_part);
+    }
+
+    // `refs` records all indexed part texts on multi-part entries.
+    let ref_report = json(d, &["--in", "refs", "ref:kr2a0007"]);
+    assert_eq!(
+        hits(&ref_report)[0]["info"]["texts"],
+        serde_json::json!([
+            "sources/texts/kr_000.txt",
+            "sources/texts/kr_003.txt",
+            "sources/texts/kr_036.txt"
+        ])
+    );
+
+    // [plain, layout] gives ONE set of passages (layout only), no duplicates.
+    let layout_hits = json(d, &["--in", "texts", "quollshared"]);
+    assert_eq!(hits(&layout_hits).len(), 1, "{layout_hits}");
+    assert_eq!(
+        hits(&layout_hits)[0]["path"],
+        "sources/texts/paper.layout.txt"
+    );
+    assert_eq!(
+        json(d, &["--in", "texts", "quollplainonly"])["state"],
+        "zero"
+    );
+
+    // Two OCR runs give ONE set of passages (first only), no duplicates.
+    let ocr_hits = json(d, &["--in", "texts", "numbatshared"]);
+    assert_eq!(hits(&ocr_hits).len(), 1, "{ocr_hits}");
+    assert_eq!(hits(&ocr_hits)[0]["path"], "sources/texts/ocr.first.txt");
+    assert_eq!(
+        json(d, &["--in", "texts", "numbatsecondonly"])["state"],
+        "zero"
+    );
+
+    // `lab search` names both left-out texts in stderr and JSON `info`.
+    let o = lab(d, &["search", "--json", "--in", "texts", "七十二卒"]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    let err = stderr(&o);
+    assert!(err.contains("sources/texts/paper.plain.txt"), "{err}");
+    assert!(err.contains("sources/texts/ocr.second.txt"), "{err}");
+    let report: Value = serde_json::from_str(&stdout(&o)).unwrap();
+    let info = report["info"].to_string();
+    assert!(info.contains("sources/texts/paper.plain.txt"), "{info}");
+    assert!(info.contains("sources/texts/ocr.second.txt"), "{info}");
+
+    // `lab archive check` reports each left-out text as an `unindexed-text` info finding.
+    let arch = lab(d, &["archive", "check"]);
+    assert_eq!(arch.status.code(), Some(0), "{}", stderr(&arch));
+    let arch_out = stdout(&arch);
+    assert!(arch_out.contains("unindexed-text"), "{arch_out}");
+    assert!(
+        arch_out.contains("sources/texts/paper.plain.txt"),
+        "{arch_out}"
+    );
+    assert!(
+        arch_out.contains("sources/texts/ocr.second.txt"),
+        "{arch_out}"
+    );
+
+    // `lab check` names the left-out texts in a notice and exits 0.
+    let chk = lab(d, &["check"]);
+    assert_eq!(chk.status.code(), Some(0), "{}", stderr(&chk));
+    let chk_out = stdout(&chk);
+    assert!(
+        chk_out.contains("sources/texts/paper.plain.txt"),
+        "{chk_out}"
+    );
+    assert!(
+        chk_out.contains("sources/texts/ocr.second.txt"),
+        "{chk_out}"
     );
 }
 

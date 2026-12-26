@@ -28,8 +28,85 @@ pub const STRUCTURE_SUFFIX: &str = ".structure.json";
 struct TextRef {
     path: String,
     /// `None` or `plain` for plain PDF text; any other value names a
-    /// structured extraction, which is preferred.
+    /// structured extraction, which is preferred within its part group.
     extraction: Option<String>,
+    /// URL or source the text came from; distinct origins within one entry are
+    /// indexed as separate parts unless `part` groups them otherwise.
+    origin: Option<String>,
+    /// Explicit part label (such as a volume, chapter or split view); texts
+    /// with different `part` values are separate parts, and texts with the
+    /// same `part` are alternates of that part.
+    part: Option<String>,
+}
+
+/// Which part of an entry a text belongs to: texts with the same key are
+/// alternate extractions of one part (only the preferred one is indexed);
+/// texts with different keys are separate parts (each gets its preferred one).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum PartKey<'a> {
+    Part(&'a str),
+    Origin(&'a str),
+    Default,
+}
+
+impl TextRef {
+    fn part_key(&self) -> PartKey<'_> {
+        if let Some(p) = self.part.as_deref() {
+            PartKey::Part(p)
+        } else if let Some(o) = self.origin.as_deref() {
+            PartKey::Origin(o)
+        } else {
+            PartKey::Default
+        }
+    }
+}
+
+/// An attached text left out of `texts` because another text of its part group
+/// was preferred.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeftOutText {
+    pub key: String,
+    pub path: String,
+    pub preferred: String,
+}
+
+/// How many left-out attached texts a one-line notice names before summarising.
+const LEFT_OUT_NAMED: usize = 5;
+
+/// One-line notice naming attached texts left out of `texts` as alternate
+/// extractions, or `None` when none are left out.
+pub fn left_out_notice(left_out: &[LeftOutText]) -> Option<String> {
+    if left_out.is_empty() {
+        return None;
+    }
+    let names: Vec<&str> = left_out
+        .iter()
+        .take(LEFT_OUT_NAMED)
+        .map(|t| t.path.as_str())
+        .collect();
+    let extra = left_out.len().saturating_sub(LEFT_OUT_NAMED);
+    let list = if extra > 0 {
+        format!(
+            "{}, … (+{extra} more; run `lab archive check` to list all)",
+            names.join(", ")
+        )
+    } else {
+        names.join(", ")
+    };
+    Some(format!(
+        "scope `texts`: {} attached text(s) left out as alternate extractions ({list}); \
+         set `part` in the registry to index them separately",
+        left_out.len()
+    ))
+}
+
+fn norm_path(path: &str) -> String {
+    Path::new(path)
+        .components()
+        .filter(|c| !matches!(c, std::path::Component::CurDir))
+        .map(|c| c.as_os_str().to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 /// One registry entry, as far as search needs it.
@@ -95,6 +172,8 @@ impl Entry {
                     Some(TextRef {
                         path: t.get("path").and_then(text_of)?,
                         extraction: t.get("extraction").and_then(text_of),
+                        origin: t.get("origin").and_then(text_of),
+                        part: t.get("part").and_then(text_of),
                     })
                 })
                 .collect(),
@@ -215,8 +294,12 @@ struct Registry {
 impl Registry {
     /// `None` when the project has no registry file.
     fn read(ctx: &Context, resolver: &mut Resolver) -> Result<Option<Self>, String> {
-        resolver.prepare([ctx.registry.as_str()])?;
-        let Some(path) = resolver.get(&ctx.registry) else {
+        Self::read_path(&ctx.registry, resolver)
+    }
+
+    fn read_path(registry: &str, resolver: &mut Resolver) -> Result<Option<Self>, String> {
+        resolver.prepare([registry])?;
+        let Some(path) = resolver.get(registry) else {
             return Ok(None);
         };
         let text =
@@ -402,8 +485,8 @@ fn catalogue(
     Ok(resolved)
 }
 
-/// The text to index of an entry and its duplicates: the last one with a
-/// structured extraction that exists, else the first plain one that exists.
+/// The text to index of one part group: the last one with a structured
+/// extraction that exists, else the first plain one that exists.
 fn preferred<'e>(
     texts: impl Iterator<Item = &'e TextRef>,
     resolver: &Resolver,
@@ -417,6 +500,107 @@ fn preferred<'e>(
         .find_map(|t| resolver.get(&t.path).map(|p| (*t, p)))
 }
 
+struct SelectedPart<'e> {
+    chosen: (&'e TextRef, PathBuf),
+    /// Other existing texts in the same part group left out in favour of `chosen`.
+    left_out: Vec<&'e TextRef>,
+}
+
+/// Groups `texts` into parts (`part`, else `origin`, else one default group)
+/// in first-seen order and picks the preferred existing text of each part.
+fn select_parts<'e>(
+    texts: impl Iterator<Item = &'e TextRef>,
+    resolver: &Resolver,
+) -> Vec<SelectedPart<'e>> {
+    let mut index: HashMap<PartKey<'e>, usize> = HashMap::new();
+    let mut groups: Vec<Vec<&'e TextRef>> = Vec::new();
+    for t in texts {
+        let key = t.part_key();
+        if let Some(&i) = index.get(&key) {
+            groups[i].push(t);
+        } else {
+            index.insert(key, groups.len());
+            groups.push(vec![t]);
+        }
+    }
+    let mut out = Vec::new();
+    for group in groups {
+        let Some(chosen) = preferred(group.iter().copied(), resolver) else {
+            continue;
+        };
+        let chosen_norm = norm_path(&chosen.0.path);
+        let mut left_out = Vec::new();
+        for t in group {
+            if norm_path(&t.path) != chosen_norm && resolver.get(&t.path).is_some() {
+                left_out.push(t);
+            }
+        }
+        out.push(SelectedPart { chosen, left_out });
+    }
+    out
+}
+
+struct TextPlan<'r> {
+    /// Every part text to index: (root entry, text ref, resolved file path).
+    indexed: Vec<(&'r Entry, &'r TextRef, PathBuf)>,
+    /// Existing attached texts left out of the index, once per normalised path.
+    left_out: Vec<LeftOutText>,
+}
+
+/// Plans which attached texts of `reg` the `texts` scope indexes and which
+/// existing attached texts are left out as alternate extractions.
+fn plan_texts<'r>(reg: &'r Registry, resolver: &Resolver) -> TextPlan<'r> {
+    let mut indexed = Vec::new();
+    // Entries that are not marked duplicates may still share one text: the
+    // first of them owns it.
+    let mut seen = HashSet::new();
+    let mut candidates = Vec::new();
+    for (root, dups) in reg.groups() {
+        let e = &reg.entries[root];
+        let texts = std::iter::once(root)
+            .chain(dups)
+            .flat_map(|i| &reg.entries[i].texts);
+        for part in select_parts(texts, resolver) {
+            let (t, file) = part.chosen;
+            if seen.insert(norm_path(&t.path)) {
+                indexed.push((e, t, file));
+            }
+            for other in part.left_out {
+                candidates.push(LeftOutText {
+                    key: e.key.clone(),
+                    path: other.path.clone(),
+                    preferred: t.path.clone(),
+                });
+            }
+        }
+    }
+    let mut left_seen = HashSet::new();
+    let left_out = candidates
+        .into_iter()
+        .filter(|c| {
+            let norm = norm_path(&c.path);
+            !seen.contains(&norm) && left_seen.insert(norm)
+        })
+        .collect();
+    TextPlan { indexed, left_out }
+}
+
+/// Every attached text in the project's registry that exists on disk (here or
+/// in the main checkout) and is left out of `texts` because another text of
+/// the same part group was preferred.
+pub fn unindexed_texts(project: &crate::config::Project) -> Result<Vec<LeftOutText>, String> {
+    let mut resolver = Resolver::new(&project.root)?;
+    let Some(reg) = Registry::read_path(&project.registry, &mut resolver)? else {
+        return Ok(Vec::new());
+    };
+    resolver.prepare(
+        reg.entries
+            .iter()
+            .flat_map(|e| e.texts.iter().map(|t| t.path.as_str())),
+    )?;
+    Ok(plan_texts(&reg, &resolver).left_out)
+}
+
 /// A `refs` source: an entry and its duplicates.
 pub struct RefDoc {
     root: Entry,
@@ -424,8 +608,10 @@ pub struct RefDoc {
     /// The resolved `(1-based line, catalogue line text)` of each entry, the
     /// root's first.
     lines: Vec<Option<(usize, String)>>,
-    /// The text the entry's passages come from, when one is here.
+    /// The first indexed text of the entry, when one is here.
     text: Option<String>,
+    /// Every indexed part text of the entry, in part order.
+    texts: Vec<String>,
 }
 
 pub fn list_refs(ctx: &Context, resolver: &mut Resolver) -> Result<Listing, String> {
@@ -445,8 +631,11 @@ pub fn list_refs(ctx: &Context, resolver: &mut Resolver) -> Result<Listing, Stri
     for (root, dups) in reg.groups() {
         let indices: Vec<usize> = std::iter::once(root).chain(dups).collect();
         let members: Vec<&Entry> = indices.iter().map(|&i| &reg.entries[i]).collect();
-        let text =
-            preferred(members.iter().flat_map(|e| &e.texts), resolver).map(|(t, _)| t.path.clone());
+        let texts: Vec<String> = select_parts(members.iter().flat_map(|e| &e.texts), resolver)
+            .into_iter()
+            .map(|p| p.chosen.0.path.clone())
+            .collect();
+        let text = texts.first().cloned();
         let entry_lines: Vec<Option<(usize, String)>> =
             indices.iter().map(|&i| resolved[i].clone()).collect();
         let mut stamp = String::new();
@@ -458,7 +647,10 @@ pub fn list_refs(ctx: &Context, resolver: &mut Resolver) -> Result<Listing, Stri
             }
             stamp.push('\n');
         }
-        stamp.push_str(text.as_deref().unwrap_or(""));
+        for t in &texts {
+            stamp.push_str(t);
+            stamp.push('\n');
+        }
         docs.push(Doc {
             scope: Scope::Refs,
             key: format!("ref:{}", members[0].key),
@@ -468,6 +660,7 @@ pub fn list_refs(ctx: &Context, resolver: &mut Resolver) -> Result<Listing, Stri
                 dups: members[1..].iter().map(|e| (*e).clone()).collect(),
                 lines: entry_lines,
                 text,
+                texts,
             })),
         });
     }
@@ -531,6 +724,18 @@ pub fn load_ref(r: &RefDoc) -> Loaded {
     .filter(|s| !s.is_empty())
     .collect::<Vec<_>>()
     .join(" · ");
+    let mut info = json!({
+        "key": e.key,
+        "year": e.year,
+        "first_author": e.authors.first(),
+        "depth": e.depth,
+        "venue": e.venue,
+        "text": r.text,
+        "duplicates": r.dups.iter().map(|d| &d.key).collect::<Vec<_>>(),
+    });
+    if r.texts.len() > 1 {
+        info["texts"] = json!(r.texts);
+    }
     Loaded::stored(
         Row {
             class: Some(Class::Paper),
@@ -540,15 +745,7 @@ pub fn load_ref(r: &RefDoc) -> Loaded {
             date: e.year.clone(),
             kind: e.depth.clone(),
             ref_key: Some(e.key.clone()),
-            info: Some(json!({
-                "key": e.key,
-                "year": e.year,
-                "first_author": e.authors.first(),
-                "depth": e.depth,
-                "venue": e.venue,
-                "text": r.text,
-                "duplicates": r.dups.iter().map(|d| &d.key).collect::<Vec<_>>(),
-            })),
+            info: Some(info),
             ids: aliases.join(" ; "),
             aliases,
             ..Row::default()
@@ -687,34 +884,28 @@ fn stale_why(recorded: &str, actual: &str) -> String {
 
 /// Every path that an entry of the registry names as a text, preferred or
 /// not, in the form of a walked path (`./a//b.md` is `a/b.md`). The `notes`
-/// scope leaves these files out: `texts` holds one text of each paper, and
-/// another extraction of it as a note would bring the duplicate back.
+/// scope leaves these files out: `texts` holds one text per part of each
+/// entry, and another extraction of it as a note would bring the duplicate back.
 pub fn text_paths(ctx: &Context, resolver: &mut Resolver) -> Result<HashSet<String>, String> {
     Ok(Registry::read(ctx, resolver)?
         .map(|reg| {
             reg.entries
                 .iter()
                 .flat_map(|e| &e.texts)
-                .map(|t| {
-                    Path::new(&t.path)
-                        .components()
-                        .filter(|c| !matches!(c, std::path::Component::CurDir))
-                        .map(|c| c.as_os_str().to_string_lossy())
-                        .collect::<Vec<_>>()
-                        .join("/")
-                })
+                .map(|t| norm_path(&t.path))
                 .collect()
         })
         .unwrap_or_default())
 }
 
-/// A `texts` source: the preferred text of an entry.
+/// A `texts` source: the preferred text of one part of an entry.
 pub struct TextDoc {
     key: String,
     title: String,
     year: Option<String>,
     path: String,
     extraction: Option<String>,
+    part: Option<String>,
     file: PathBuf,
     sidecar: Option<(String, PathBuf)>,
 }
@@ -735,23 +926,11 @@ pub fn list_texts(ctx: &Context, resolver: &mut Resolver) -> Result<Listing, Str
             .flat_map(|e| e.texts.iter().map(|t| t.path.as_str()))
             .chain(sidecars.iter().map(String::as_str)),
     )?;
+    let plan = plan_texts(&reg, resolver);
     let mut docs = Vec::new();
-    // Entries that are not marked duplicates may still share one text: the
-    // first of them owns it.
-    let mut seen = std::collections::HashSet::new();
     // Texts that this linked worktree lacks and reads from the main checkout.
     let mut from_main = 0;
-    for (root, dups) in reg.groups() {
-        let e = &reg.entries[root];
-        let texts = std::iter::once(root)
-            .chain(dups)
-            .flat_map(|i| &reg.entries[i].texts);
-        let Some((t, file)) = preferred(texts, resolver) else {
-            continue;
-        };
-        if !seen.insert(t.path.clone()) {
-            continue;
-        }
+    for (e, t, file) in plan.indexed {
         let side_rel = format!("{}{STRUCTURE_SUFFIX}", t.path);
         let sidecar = resolver.get(&side_rel).map(|p| (side_rel, p));
         let Some(text_stamp) = file_stamp(&file) else {
@@ -761,14 +940,15 @@ pub fn list_texts(ctx: &Context, resolver: &mut Resolver) -> Result<Listing, Str
             from_main += 1;
         }
         let stamp = format!(
-            "{text_stamp}|{}|{}|{}|{:?}",
+            "{text_stamp}|{}|{}|{}|{:?}|{:?}",
             sidecar
                 .as_ref()
                 .and_then(|(_, p)| file_stamp(p))
                 .unwrap_or_default(),
             e.key,
             e.title,
-            e.year
+            e.year,
+            t.part
         );
         docs.push(Doc {
             scope: Scope::Texts,
@@ -780,12 +960,13 @@ pub fn list_texts(ctx: &Context, resolver: &mut Resolver) -> Result<Listing, Str
                 year: e.year.clone(),
                 path: t.path.clone(),
                 extraction: t.extraction.clone(),
+                part: t.part.clone(),
                 file,
                 sidecar,
             })),
         });
     }
-    let info = resolver
+    let mut info: Vec<String> = resolver
         .main_checkout()
         .filter(|_| from_main > 0)
         .map(|main| {
@@ -798,6 +979,9 @@ pub fn list_texts(ctx: &Context, resolver: &mut Resolver) -> Result<Listing, Str
         })
         .into_iter()
         .collect();
+    if let Some(notice) = left_out_notice(&plan.left_out) {
+        info.push(notice);
+    }
     Ok(Listing {
         info,
         ..Listing::complete(docs).with_notices(reg.notices(ctx))
@@ -850,6 +1034,15 @@ pub fn load_text(t: &TextDoc) -> Result<Loaded, String> {
         }]
     });
     let units = windows(&text, &spans);
+    let mut info = json!({
+        "key": t.key,
+        "year": t.year,
+        "extraction": t.extraction,
+        "structure": used,
+    });
+    if let Some(part) = &t.part {
+        info["part"] = json!(part);
+    }
     Ok(Loaded::stored(
         Row {
             class: Some(Class::Paper),
@@ -859,12 +1052,7 @@ pub fn load_text(t: &TextDoc) -> Result<Loaded, String> {
             date: t.year.clone(),
             kind: t.extraction.clone(),
             ref_key: Some(t.key.clone()),
-            info: Some(json!({
-                "key": t.key,
-                "year": t.year,
-                "extraction": t.extraction,
-                "structure": used,
-            })),
+            info: Some(info),
             ..Row::default()
         },
         units,
@@ -1181,13 +1369,19 @@ mod tests {
     #[test]
     fn reads_an_entry_with_null_and_number_fields() {
         let e = Entry::parse(
-            r#"{"key":7,"title":"T","authors":null,"year":2024,"ids":{"arxiv":"2401.1v2","doi":null},"texts":[{"path":"t/hirec.md","extraction":"docling"},{"path":"t/7.txt"},{"path":"t/hirec.txt"}],"duplicate_of":null,"source":{"path":"refs.md","line":3}}"#,
+            r#"{"key":7,"title":"T","authors":null,"year":2024,"ids":{"arxiv":"2401.1v2","doi":null},"texts":[{"path":"t/hirec.md","extraction":"docling","origin":"https://example.org/p.pdf","part":1},{"path":"t/7.txt","part":"  "},{"path":"t/hirec.txt"}],"duplicate_of":null,"source":{"path":"refs.md","line":3}}"#,
         )
         .unwrap();
         assert_eq!((e.key.as_str(), e.year.as_deref()), ("7", Some("2024")));
         assert!(e.authors.is_empty());
         assert_eq!(e.aliases(), ["ref:7", "2401.1"]);
         assert_eq!(e.texts[0].extraction.as_deref(), Some("docling"));
+        assert_eq!(
+            e.texts[0].origin.as_deref(),
+            Some("https://example.org/p.pdf")
+        );
+        assert_eq!(e.texts[0].part.as_deref(), Some("1"));
+        assert_eq!(e.texts[1].part, None);
         assert_eq!(e.source, Some(("refs.md".into(), Some(3))));
         let lineless =
             Entry::parse(r#"{"key":"8","title":"U","source":{"path":"refs.md"}}"#).unwrap();
@@ -1223,6 +1417,129 @@ Bo Chen. *Unnumbered Fallback*. Venue B, 2025.
             Some(&(9, "Bo Chen. *Unnumbered Fallback*. Venue B, 2025.".into()))
         );
         assert_eq!(found.get("3"), Some(&(11, "## Reference 3".into())));
+    }
+
+    #[test]
+    fn select_parts_distinguishes_parts_from_alternates_and_formats_notices() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for rel in [
+            "t/vol1.txt",
+            "t/vol2.txt",
+            "t/vol3.txt",
+            "t/vol1.docling.md",
+            "t/ocr1.txt",
+            "t/ocr2.txt",
+            "t/split-main.txt",
+            "t/split-note.txt",
+        ] {
+            let p = root.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, "text\n").unwrap();
+        }
+        let resolver = Resolver::new(root).unwrap();
+        let tr =
+            |path: &str, extraction: Option<&str>, origin: Option<&str>, part: Option<&str>| {
+                TextRef {
+                    path: path.into(),
+                    extraction: extraction.map(str::to_string),
+                    origin: origin.map(str::to_string),
+                    part: part.map(str::to_string),
+                }
+            };
+
+        // Three distinct origins: all three parts indexed, none left out;
+        // a structured extraction sharing vol1's origin replaces vol1 plain.
+        let parts = [
+            tr("t/vol1.txt", Some("plain"), Some("https://e/v1"), None),
+            tr(
+                "t/vol1.docling.md",
+                Some("docling"),
+                Some("https://e/v1"),
+                None,
+            ),
+            tr("t/vol2.txt", None, Some("https://e/v2"), None),
+            tr("t/vol3.txt", None, Some("https://e/v3"), None),
+            // Missing file in vol2's group is not reported as left out.
+            tr("t/vol2-missing.txt", None, Some("https://e/v2"), None),
+        ];
+        let selected = select_parts(parts.iter(), &resolver);
+        let chosen: Vec<&str> = selected.iter().map(|s| s.chosen.0.path.as_str()).collect();
+        let left: Vec<&str> = selected
+            .iter()
+            .flat_map(|s| s.left_out.iter().map(|t| t.path.as_str()))
+            .collect();
+        assert_eq!(chosen, ["t/vol1.docling.md", "t/vol2.txt", "t/vol3.txt"]);
+        assert_eq!(left, ["t/vol1.txt"]);
+
+        // Two OCR runs with same origin (and no extraction) keep only the first.
+        let ocrs = [
+            tr("t/ocr1.txt", None, Some("https://e/ocr"), None),
+            tr("t/ocr2.txt", None, Some("https://e/ocr"), None),
+        ];
+        let selected = select_parts(ocrs.iter(), &resolver);
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].chosen.0.path, "t/ocr1.txt");
+        assert_eq!(selected[0].left_out[0].path, "t/ocr2.txt");
+
+        // Explicit `part` splits texts that share an origin.
+        let split = [
+            tr(
+                "t/split-main.txt",
+                None,
+                Some("https://e/raw"),
+                Some("main"),
+            ),
+            tr(
+                "t/split-note.txt",
+                None,
+                Some("https://e/raw"),
+                Some("note"),
+            ),
+        ];
+        let selected = select_parts(split.iter(), &resolver);
+        let chosen: Vec<&str> = selected.iter().map(|s| s.chosen.0.path.as_str()).collect();
+        assert_eq!(chosen, ["t/split-main.txt", "t/split-note.txt"]);
+        assert!(selected.iter().all(|s| s.left_out.is_empty()));
+
+        // Explicit same `part` merges texts from different mirror origins.
+        let mirrors = [
+            tr(
+                "t/vol1.txt",
+                Some("plain"),
+                Some("https://mirror-a/p"),
+                Some("full"),
+            ),
+            tr(
+                "t/vol1.docling.md",
+                Some("docling"),
+                Some("https://mirror-b/p"),
+                Some("full"),
+            ),
+        ];
+        let selected = select_parts(mirrors.iter(), &resolver);
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].chosen.0.path, "t/vol1.docling.md");
+        assert_eq!(selected[0].left_out[0].path, "t/vol1.txt");
+
+        // Notice formatting: empty -> None, small -> all named, >5 -> summarised.
+        assert_eq!(left_out_notice(&[]), None);
+        let many: Vec<LeftOutText> = (1..=7)
+            .map(|i| LeftOutText {
+                key: "k".into(),
+                path: format!("t/f{i}.txt"),
+                preferred: "t/p.txt".into(),
+            })
+            .collect();
+        let small = left_out_notice(&many[..2]).unwrap();
+        assert!(small.contains("2 attached text(s)"), "{small}");
+        assert!(small.contains("t/f1.txt, t/f2.txt"), "{small}");
+        assert!(!small.contains("more"), "{small}");
+        let big = left_out_notice(&many).unwrap();
+        assert!(big.contains("7 attached text(s)"), "{big}");
+        assert!(big.contains("t/f5.txt"), "{big}");
+        assert!(!big.contains("t/f6.txt"), "{big}");
+        assert!(big.contains("+2 more"), "{big}");
     }
 
     #[test]

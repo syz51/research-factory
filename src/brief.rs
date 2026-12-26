@@ -449,17 +449,14 @@ pub struct Archive {
     pub start: Option<(String, Option<u64>)>,
     /// The generated index files.
     pub indexes: Vec<String>,
-    /// The project's `.mcp.json` runs `lab mcp` (see `lab_mcp_configured`).
+    /// The project configures `lab mcp` (see `lab_mcp_configured`).
     pub mcp: bool,
     /// The reference registry, when it exists.
     pub registry: Option<String>,
 }
 
-/// Whether the project's `.mcp.json` has a server whose command is `lab`
-/// (by file name) with the arguments `["mcp"]`. A missing or unreadable file
-/// means no: the brief then says how to add the server.
-pub fn lab_mcp_configured(root: &Path) -> bool {
-    let Ok(text) = std::fs::read_to_string(root.join(".mcp.json")) else {
+fn mcp_file_has_lab(path: &Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(path) else {
         return false;
     };
     let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) else {
@@ -474,6 +471,25 @@ pub fn lab_mcp_configured(root: &Path) -> bool {
             .and_then(|c| c.as_str())
             .is_some_and(|c| Path::new(c).file_name().is_some_and(|n| n == "lab"));
         lab && s.get("args") == Some(&serde_json::json!(["mcp"]))
+    })
+}
+
+/// Whether the project configures a server whose command is `lab` (by file
+/// name) with the arguments `["mcp"]`, in `.mcp.json` or an Antigravity
+/// workspace plugin (`.agents/plugins/*/mcp_config.json` or
+/// `.agent/plugins/*/mcp_config.json`). A missing or unreadable file means no:
+/// the brief then says how to add the server.
+pub fn lab_mcp_configured(root: &Path) -> bool {
+    if mcp_file_has_lab(&root.join(".mcp.json")) {
+        return true;
+    }
+    [".agents", ".agent"].into_iter().any(|dir| {
+        let Ok(entries) = std::fs::read_dir(root.join(dir).join("plugins")) else {
+            return false;
+        };
+        entries
+            .flatten()
+            .any(|entry| mcp_file_has_lab(&entry.path().join("mcp_config.json")))
     })
 }
 
@@ -1065,6 +1081,54 @@ mod tests {
             "{text}"
         );
         assert!(!text.contains(".mcp.json"));
+    }
+
+    #[test]
+    fn lab_mcp_configured_detects_workspace_plugin_mcp_config() {
+        // `.agents/plugins/<name>/mcp_config.json` without `.mcp.json`.
+        let tmp = tempfile::tempdir().unwrap();
+        let plugins = tmp.path().join(".agents/plugins");
+        std::fs::create_dir_all(plugins.join("broken")).unwrap();
+        std::fs::write(plugins.join("README.md"), "not a plugin dir").unwrap();
+        std::fs::write(plugins.join("broken/mcp_config.json"), "not json").unwrap();
+        std::fs::create_dir_all(plugins.join("other")).unwrap();
+        std::fs::write(
+            plugins.join("other/mcp_config.json"),
+            r#"{"mcpServers":{"x":{"command":"lab","args":["search"]}}}"#,
+        )
+        .unwrap();
+        // Nested deeper than `plugins/*/mcp_config.json` is not matched.
+        std::fs::create_dir_all(plugins.join("deep/nested")).unwrap();
+        std::fs::write(
+            plugins.join("deep/nested/mcp_config.json"),
+            r#"{"mcpServers":{"lab":{"command":"lab","args":["mcp"]}}}"#,
+        )
+        .unwrap();
+        assert!(!lab_mcp_configured(tmp.path()));
+
+        // `.agents/plugins/lab/mcp_config.json` works without `.mcp.json`.
+        std::fs::create_dir_all(plugins.join("lab")).unwrap();
+        std::fs::write(
+            plugins.join("lab/mcp_config.json"),
+            r#"{"mcpServers":{"lab":{"command":"lab","args":["mcp"]}}}"#,
+        )
+        .unwrap();
+        assert!(lab_mcp_configured(tmp.path()));
+
+        // Invalid `.mcp.json` does not block fallback to plugin configs.
+        std::fs::write(tmp.path().join(".mcp.json"), "not json").unwrap();
+        assert!(lab_mcp_configured(tmp.path()));
+
+        // `.agent/plugins/<name>/mcp_config.json` is also detected.
+        let singular = tempfile::tempdir().unwrap();
+        let plugin = singular.path().join(".agent/plugins/research");
+        std::fs::create_dir_all(&plugin).unwrap();
+        std::fs::write(
+            plugin.join("mcp_config.json"),
+            r#"{"mcpServers":{"archive":{"command":"/usr/local/bin/lab","args":["mcp"]}}}"#,
+        )
+        .unwrap();
+        assert!(lab_mcp_configured(singular.path()));
     }
 
     #[test]
