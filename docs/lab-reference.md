@@ -153,7 +153,7 @@ Read-only check of the archive:
 - unsealed, edited, or missing sealed files;
 - with `[lab.archive.open_items]`, an `open-item` error for each list item under a heading such as "Limits" or "Open questions" in a record of a board task (front matter `task`) that names no board task and no `no action:` reason;
 - an `id-taken-on-default-branch` warning naming a record whose id a record added on the default branch since the merge base also has at another path (take a new id before the merge, or the merge gives a `duplicate-id` error);
-- `similar-record` warning on each new record file (via `lab archive similar`).
+- `similar-record` warning on each new record file whose matches are neither linked nor listed in `distinct_from` (via `lab archive similar`).
 
 With `--format jsonl` it is a `[[lab.checks]]` checker.
 
@@ -175,7 +175,7 @@ Gives a record a new id: renames its file, changes its `id` and title heading, u
 
 ### `lab archive similar FILE|WORDS...`
 
-The duplicate check: lists the records that hold most of the weight of a record's title and aliases, or of the words given. Prints `skipped: REASON` and exits `0` when the search fails. `lab archive check` runs it on each new record file as a `similar-record` warning.
+The duplicate check: lists the records that hold most of the weight of a record's title and aliases, or of the words given. Prints `skipped: REASON` and exits `0` when the search fails. `lab archive check` runs it on each new record file as a `similar-record` warning; linking a matched record (Markdown link or front-matter relation) or listing its id or path in `distinct_from` front matter clears it.
 
 ### `lab archive log [--since YYYY-MM-DD] [ID|PATH]`
 
