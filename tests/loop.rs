@@ -1060,3 +1060,373 @@ notify = ["sh", "notify.sh"]
         "{brief_text}"
     );
 }
+
+#[test]
+fn killing_the_loop_after_one_send_does_not_resend_that_signal() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    project(d);
+    // Notify numbers each returned ref (T-1, T-2, ...) and, when `pause-on-second`
+    // is present, pauses on the second send after writing its pid so the test can
+    // SIGKILL `lab loop` deterministically after the first send has been saved.
+    write(
+        d,
+        "notify.sh",
+        "#!/bin/sh\n\
+         set -eu\n\
+         n=0\n\
+         if [ -f sent.jsonl ]; then n=$(wc -l < sent.jsonl | tr -d ' '); fi\n\
+         if [ \"$n\" -eq 1 ] && [ -f pause-on-second ]; then\n\
+             echo $$ > second.pid.tmp\n\
+             mv second.pid.tmp second.pid\n\
+             exec sleep 30\n\
+         fi\n\
+         cat >> sent.jsonl\n\
+         echo\n\
+         n=$((n + 1))\n\
+         echo \"T-$n\"\n",
+    );
+    write(d, "pause-on-second", "");
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_lab"))
+        .args(["loop"])
+        .current_dir(d)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn lab loop");
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let second_pid = loop {
+        if let Ok(pid) = std::fs::read_to_string(d.join("second.pid"))
+            && !pid.trim().is_empty()
+        {
+            break pid.trim().to_string();
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the loop never reached the second notify call"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    };
+
+    // Kill `lab loop` mid-run (after signal #1 succeeded and before signal #2 finishes),
+    // and clean up the paused notify child so no sleep lingers.
+    child.kill().expect("kill lab loop");
+    let status = child.wait().expect("wait killed lab loop");
+    assert!(!status.success(), "killed process should not exit 0");
+    let _ = Command::new("/bin/kill")
+        .args(["-KILL", &second_pid])
+        .status();
+
+    // Signal #1's ref is already persisted in signals.json even though last.json was never written.
+    assert!(
+        !d.join(".research/lab/loop/last.json").exists(),
+        "killed loop should not have written last.json"
+    );
+    let mid_state: serde_json::Value =
+        serde_json::from_str(&read(d, ".research/lab/loop/signals.json")).unwrap();
+    assert_eq!(
+        mid_state["signals"]["lesson-verifiable:fewer-rereads"]["ref"],
+        "T-1"
+    );
+    assert!(mid_state["signals"]["lesson-verifiable:fewer-rereads"]["pending"].is_null());
+    assert_eq!(
+        mid_state["signals"]["lesson-unmeasurable:never-seen"]["pending"],
+        "new"
+    );
+
+    // Wait for the OS to release the killed process's lock, then run the next loop.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while locked(d) {
+        assert!(Instant::now() < deadline, "lock still held after kill");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    std::fs::remove_file(d.join("pause-on-second")).unwrap();
+
+    let out = lab(d, &["loop"]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let all_sent = sent(d);
+    let ids: Vec<&str> = all_sent.iter().map(|s| s["id"].as_str().unwrap()).collect();
+    assert_eq!(
+        ids,
+        [
+            "lesson-verifiable:fewer-rereads",
+            "lesson-unmeasurable:never-seen",
+            "uncovered-rules"
+        ],
+        "signal #1 must not be sent again after the crash"
+    );
+    let rec = last(d);
+    let sig_statuses: Vec<(&str, &str, Option<&str>)> = rec["signals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| {
+            (
+                s["id"].as_str().unwrap(),
+                s["status"].as_str().unwrap(),
+                s["ref"].as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        sig_statuses,
+        [
+            ("lesson-verifiable:fewer-rereads", "unchanged", Some("T-1")),
+            ("lesson-unmeasurable:never-seen", "notified", Some("T-2")),
+            ("uncovered-rules", "notified", Some("T-3")),
+        ]
+    );
+}
+
+#[test]
+fn board_notify_reuses_open_task_by_signal_id_and_files_when_none_open() {
+    use std::io::Write as _;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    if Command::new("jq").arg("--version").output().is_err() {
+        eprintln!("skipped: board-notify.sh needs jq");
+        return;
+    }
+
+    const SCRIPT: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/skill/research-factory/scripts/board-notify.sh"
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let bin = d.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let state = d.join("tasks.json");
+    std::fs::write(&state, "[]\n").unwrap();
+
+    // Stub `board` implementing show, ls, note, and add against `tasks.json`.
+    let stub = bin.join("board");
+    std::fs::write(
+        &stub,
+        format!(
+            r#"#!/bin/sh
+set -eu
+STATE='{state}'
+LOG='{log}'
+NOTES='{notes}'
+FAIL_LS='{fail_ls}'
+cmd="$1"; shift
+printf '%s %s\n' "$cmd" "$*" >> "$LOG"
+case "$cmd" in
+    show)
+        ref=""
+        while [ $# -gt 0 ]; do
+            case "$1" in
+                --json) shift ;;
+                *) ref="$1"; shift ;;
+            esac
+        done
+        task=$(jq -c --arg id "$ref" '.[] | select(.id == $id)' "$STATE")
+        if [ -z "$task" ]; then
+            echo "not_found: $ref" >&2
+            exit 1
+        fi
+        printf '{{"task":%s}}\n' "$task"
+        ;;
+    ls)
+        if [ -f "$FAIL_LS" ]; then
+            echo "board server unavailable" >&2
+            exit 1
+        fi
+        board=""
+        open=0
+        while [ $# -gt 0 ]; do
+            case "$1" in
+                --json) shift ;;
+                --open) open=1; shift ;;
+                --board) board="$2"; shift 2 ;;
+                --fields|--limit|--after) shift 2 ;;
+                *) shift ;;
+            esac
+        done
+        jq --arg b "$board" --argjson open "$open" '
+            [ .[]
+              | select($b == "" or .board == $b)
+              | select($open == 0 or (.status != "done" and .status != "dropped"))
+            ]
+        ' "$STATE"
+        ;;
+    note)
+        while [ $# -gt 0 ]; do
+            case "$1" in
+                --kind) shift 2 ;;
+                *) break ;;
+            esac
+        done
+        printf '%s\t%s\n' "$1" "$2" >> "$NOTES"
+        ;;
+    add)
+        board=""
+        body=""
+        while [ $# -gt 0 ]; do
+            case "$1" in
+                --json) shift ;;
+                --board) board="$2"; shift 2 ;;
+                --body) body="$2"; shift 2 ;;
+                --priority|--auto|--accept) shift 2 ;;
+                *) title="$1"; shift ;;
+            esac
+        done
+        n=$(jq 'length + 1' "$STATE")
+        id="T-$n"
+        tmp="$STATE.tmp"
+        jq --arg id "$id" --arg b "$board" --arg body "$body" --arg title "$title" \
+            '. + [{{"id": $id, "board": $b, "status": "open", "body": $body, "title": $title}}]' \
+            "$STATE" > "$tmp"
+        mv "$tmp" "$STATE"
+        printf '{{"id":"%s"}}\n' "$id"
+        ;;
+    *)
+        echo "unexpected board subcommand: $cmd" >&2
+        exit 2
+        ;;
+esac
+"#,
+            state = state.display(),
+            log = d.join("calls.log").display(),
+            notes = d.join("notes.log").display(),
+            fail_ls = d.join("fail-ls").display(),
+        ),
+    )
+    .unwrap();
+    let mut perms = std::fs::metadata(&stub).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&stub, perms).unwrap();
+
+    let path_env = format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let run_notify = |sig: &serde_json::Value| -> Output {
+        let mut child = Command::new("sh")
+            .args([SCRIPT, "--board", "demo-board"])
+            .env("PATH", &path_env)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(sig.to_string().as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    };
+    let make_signal = |id: &str, reference: Option<&str>, reopened: bool| {
+        serde_json::json!({
+            "schema": "rf.signal/1",
+            "project": "demo",
+            "id": id,
+            "kind": "lesson-worse",
+            "lesson": "l1",
+            "title": format!("Revise {id}"),
+            "body": "Evaluation details.",
+            "detail": "worse",
+            "repeat": false,
+            "reopened": reopened,
+            "ref": reference,
+            "first_seen": "2026-01-10T00:00:00Z",
+            "at": "2026-01-10T00:00:00Z"
+        })
+    };
+    let add_count = || {
+        read(d, "calls.log")
+            .lines()
+            .filter(|l| l.starts_with("add "))
+            .count()
+    };
+
+    // 1. No open task -> files a new task via `board add`.
+    let out = run_notify(&make_signal("lesson-worse:foo", None, false));
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(stdout(&out).trim(), "T-1");
+    assert_eq!(add_count(), 1);
+    let tasks: serde_json::Value = serde_json::from_str(&read(d, "tasks.json")).unwrap();
+    assert!(
+        tasks[0]["body"]
+            .as_str()
+            .unwrap()
+            .starts_with("Signal `lesson-worse:foo` from `lab loop` in project demo.")
+    );
+
+    // 2. Same signal with no ref -> finds open T-1 by exact prefix and notes it instead of `board add`.
+    let out = run_notify(&make_signal("lesson-worse:foo", None, false));
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(stdout(&out).trim(), "T-1");
+    assert_eq!(add_count(), 1, "must not file a duplicate task");
+    let notes = read(d, "notes.log");
+    assert!(
+        notes.contains("T-1\tlab loop (demo): lesson-worse:foo sent again: worse"),
+        "{notes}"
+    );
+
+    // 3. Prefix exactness: `lesson-worse:fo` must not match `Signal `lesson-worse:foo``.
+    let out = run_notify(&make_signal("lesson-worse:fo", None, false));
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(stdout(&out).trim(), "T-2");
+    assert_eq!(add_count(), 2);
+
+    // 4. Prefix exactness: a body mentioning `Signal `lesson-worse:bar`` mid-body must not match.
+    let mut tasks: Vec<serde_json::Value> = serde_json::from_str(&read(d, "tasks.json")).unwrap();
+    tasks.push(serde_json::json!({
+        "id": "T-mention",
+        "board": "demo-board",
+        "status": "open",
+        "body": "Proposal: mentions Signal `lesson-worse:bar` in the middle.",
+        "title": "Other task"
+    }));
+    std::fs::write(&state, serde_json::to_string(&tasks).unwrap()).unwrap();
+    let out = run_notify(&make_signal("lesson-worse:bar", None, false));
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(stdout(&out).trim(), "T-4");
+    assert_eq!(add_count(), 3);
+
+    // 5. A closed (`done`) task with matching prefix does not block filing a new task.
+    let mut tasks: Vec<serde_json::Value> = serde_json::from_str(&read(d, "tasks.json")).unwrap();
+    for t in &mut tasks {
+        if t["id"] == "T-4" {
+            t["status"] = serde_json::json!("done");
+        }
+    }
+    std::fs::write(&state, serde_json::to_string(&tasks).unwrap()).unwrap();
+    let out = run_notify(&make_signal("lesson-worse:bar", None, false));
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(stdout(&out).trim(), "T-5");
+    assert_eq!(add_count(), 4);
+
+    // 6. Stale closed ref (`T-4` is done) when an open task (`T-5`) already exists:
+    // reuses `T-5` instead of filing a duplicate.
+    let out = run_notify(&make_signal("lesson-worse:bar", Some("T-4"), true));
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(stdout(&out).trim(), "T-5");
+    assert_eq!(add_count(), 4, "must reuse open T-5 instead of adding");
+    let notes = read(d, "notes.log");
+    assert!(
+        notes.contains("T-5\tlab loop (demo): lesson-worse:bar came back after going away: worse"),
+        "{notes}"
+    );
+
+    // 7. If `board ls` fails, abort rather than silently filing a duplicate.
+    write(d, "fail-ls", "");
+    let out = run_notify(&make_signal("lesson-worse:foo", None, false));
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr(&out).contains("board ls failed"), "{}", stderr(&out));
+    assert_eq!(add_count(), 4);
+}

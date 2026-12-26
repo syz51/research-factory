@@ -578,8 +578,9 @@ pub fn run(
     })
 }
 
-/// Evaluates, derives the signals, sends the due ones and saves the dedupe
-/// state, filling in `record`. Returns the signals as sent.
+/// Evaluates, derives the signals, sends the due ones (saving the dedupe state
+/// after each send so a crash does not resend already-notified signals), and
+/// fills in `record`. Returns the signals as sent.
 fn evaluate_and_send(
     project: &Project,
     cfg: &crate::config::LoopConfig,
@@ -626,26 +627,32 @@ fn evaluate_and_send(
         );
     }
     record.resolved = plan.resolved;
+    let mut saved = false;
     for (s, send) in sigs.iter().zip(plan.send) {
         let status = match (send, &cfg.notify) {
             (false, _) => SendStatus::Unchanged,
             (true, None) => SendStatus::Pending,
-            (true, Some(argv)) => match notify(project, argv, s, log) {
-                Ok(out) => {
-                    let reference = out
-                        .lines()
-                        .map(str::trim)
-                        .find(|l| !l.is_empty())
-                        .map(|l| l.chars().take(200).collect::<String>());
-                    state.sent(&s.id, now, reference);
-                    SendStatus::Notified
-                }
-                Err(e) => {
-                    record.errors.push(format!("notify {}: {e}", s.id));
-                    state.failed(&s.id, e);
-                    SendStatus::Failed
-                }
-            },
+            (true, Some(argv)) => {
+                let status = match notify(project, argv, s, log) {
+                    Ok(out) => {
+                        let reference = out
+                            .lines()
+                            .map(str::trim)
+                            .find(|l| !l.is_empty())
+                            .map(|l| l.chars().take(200).collect::<String>());
+                        state.sent(&s.id, now, reference);
+                        SendStatus::Notified
+                    }
+                    Err(e) => {
+                        record.errors.push(format!("notify {}: {e}", s.id));
+                        state.failed(&s.id, e);
+                        SendStatus::Failed
+                    }
+                };
+                save_json(state_path, &state)?;
+                saved = true;
+                status
+            }
         };
         record.signals.push(SignalStatus {
             id: s.id.clone(),
@@ -658,7 +665,9 @@ fn evaluate_and_send(
     for s in &mut sigs {
         s.reference = state.signals.get(&s.id).and_then(|e| e.reference.clone());
     }
-    save_json(state_path, &state)?;
+    if !saved {
+        save_json(state_path, &state)?;
+    }
     Ok(sigs)
 }
 
