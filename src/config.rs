@@ -787,14 +787,16 @@ impl Project {
 
     /// Today's date in the project's zone.
     pub fn today(&self) -> jiff::civil::Date {
-        jiff::Timestamp::now().to_zoned(self.tz.clone()).date()
+        jiff::Timestamp::now()
+            .to_zoned_datetime(self.tz.clone())
+            .date()
     }
 
     /// The calendar date, in the project's zone, of a stored RFC 3339 time.
     pub fn date_of(&self, timestamp: &str) -> Result<jiff::civil::Date, String> {
         timestamp
             .parse::<jiff::Timestamp>()
-            .map(|t| t.to_zoned(self.tz.clone()).date())
+            .map(|t| t.to_zoned_datetime(self.tz.clone()).date())
             .map_err(|e| format!("bad timestamp `{timestamp}`: {e}"))
     }
 }

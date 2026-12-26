@@ -98,7 +98,7 @@ impl AdoptedAt {
     pub fn date_in(self, tz: &jiff::tz::TimeZone) -> jiff::civil::Date {
         match self {
             Self::Date(d) => d,
-            Self::Timestamp(t) => t.to_zoned(tz.clone()).date(),
+            Self::Timestamp(t) => t.to_zoned_datetime(tz.clone()).date(),
         }
     }
 }
