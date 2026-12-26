@@ -166,9 +166,9 @@ The single completion gate of archive model 2: checks front matter and writes th
 
 Equivalent to `lab search --in notes --records TERMS...`.
 
-### `lab archive next PREFIX [--width N] [--reserve] [--peek] [--title TITLE]`
+### `lab archive next [PREFIX] [--width N] [--reserve] [--peek] [--reset] [--title TITLE]`
 
-Prints the next free id with that prefix, keeping the existing zero padding (`D007` → `D008`); `--width` starts a new series. It also counts the ids on the default branch and in the other worktrees' work trees. With `--reserve` (the default with `[lab.archive] model = 2`), the number is recorded in the main checkout's ignored state directory under a lock, so two worktrees never get the same one; `--peek` prints it and reserves nothing. `--title TITLE` prints the records on the same topic on stderr.
+Prints the next free id with that prefix, keeping the existing zero padding (`D007` → `D008`); `--width` starts a new series. It also counts the ids on the default branch and in the other worktrees' work trees. With `--reserve` (the default with `[lab.archive] model = 2`), each reserved number is recorded with its checkout and timestamp in the main checkout's ignored state directory under a lock, so two worktrees never get the same one; `--peek` prints it and reserves nothing. Selection starts one above the highest live id and skips active reservations, and reservations are automatically pruned once a live record carries the number, once their worktree is removed, or after 24 hours, so a removed provisional high-numbered record never permanently latches future ids. A warning on stderr reports when a worktree record or stored reservation jumps far past the highest live id. `--reset` clears stored reservations for `PREFIX` (or all prefixes when `PREFIX` is omitted) without reserving a new number. `--title TITLE` prints the records on the same topic on stderr.
 
 ### `lab archive renumber OLD NEW [--dry-run]`
 

@@ -829,9 +829,7 @@ pub fn next(
     let id = if reserve || peek || spec.cfg.model >= 2 {
         reserve::reserve(&spec, config, prefix, width, !peek)?
     } else {
-        let mut ids = reserve::ids(&spec)?;
-        ids.extend(reserve::elsewhere(&spec, config)?);
-        index::next_id(ids.iter().map(String::as_str), prefix, width)
+        reserve::next_unreserved(&spec, config, prefix, width)?
     };
     match id {
         Some(id) => {
@@ -845,6 +843,19 @@ pub fn next(
             Ok(ExitCode::from(1))
         }
     }
+}
+
+/// `lab archive next --reset [PREFIX]`: clears stored reservations for one
+/// prefix or all prefixes without reserving a new number.
+pub fn reset_reservations(
+    project: &Project,
+    config: Option<&Path>,
+    prefix: Option<&str>,
+) -> Result<ExitCode, String> {
+    let spec = Spec::new(project)?;
+    let message = reserve::reset(&spec, config, prefix)?;
+    println!("{message}");
+    Ok(ExitCode::SUCCESS)
 }
 
 /// A heading-derived title without a leading copy of the record's id, as in
