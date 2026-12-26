@@ -1,36 +1,54 @@
 #!/bin/sh
-# Claude Code PreToolUse hook: refuses a tool call that would delete or edit a
-# stored check run (`.research/lab/checks/*.jsonl`). Every `lab check` run is
-# evidence; the skill says never to delete or edit stored findings. Off until
-# you add it to a settings file:
+# PreToolUse hook for Claude Code and Antigravity: refuses a tool call that
+# would delete or edit a stored check run (`.research/lab/checks/*.jsonl`).
+# Every `lab check` run is evidence; the skill says never to delete or edit
+# stored findings. Off until you add it to a settings or hooks file:
 #
+#   Claude Code (.claude/settings.json):
 #   "PreToolUse": [{ "matcher": "Bash|Edit|Write|MultiEdit|NotebookEdit",
 #     "hooks": [{ "type": "command",
 #       "command": "sh .claude/skills/research-factory/scripts/guard-check-runs.sh" }] }]
 #
+#   Antigravity (.agents/hooks.json; commands run with .agents/ as cwd):
+#   "PreToolUse": [{ "matcher": "run_command|edit_file|write_file",
+#     "hooks": [{ "type": "command",
+#       "command": "sh ../.claude/skills/research-factory/scripts/guard-check-runs.sh" }] }]
+#
+# Payload and response formats:
+# - Claude Code (`tool_name`, `tool_input`, `cwd`, `$CLAUDE_PROJECT_DIR`):
+#   allows with empty stdout; refuses with `hookSpecificOutput`
+#   (`hookEventName: "PreToolUse"`, `permissionDecision: "deny"`,
+#   `permissionDecisionReason`).
+# - Antigravity (`toolCall.name`, `toolCall.args`, `cwd`, `workspacePaths`,
+#   `artifactDirectoryPath`, `hookEventName`): allows with
+#   `{"decision":"allow"}`; refuses with `{"decision":"deny","reason":"..."}`.
+#
 # It refuses:
-# - Edit, Write, MultiEdit and NotebookEdit on a path under .research/lab/checks/.
-# - A Bash command part (split at `;`, `&&`, `||`, `|` and newlines outside
-#   quotes) that runs rm, rmdir, unlink, shred, truncate, mv, `sed -i`,
-#   `perl -i`, `find -delete`, `find -exec rm`, or git rm, mv, clean, checkout
-#   or restore (not `restore --staged` alone), and names a path under
-#   .research/lab/checks (or `checks/` from .research/lab). After `xargs`, a
-#   path named anywhere in the command counts. For direct `rm` or `unlink`
-#   (not via `xargs`), targets are allowed when every operand is an untracked
-#   regular file at `.research/lab/checks/*.jsonl` inside a git working tree
-#   (not tracked in the index or HEAD, not a symlink, not a directory) whose
-#   raw git blob hash matches the committed regular-file blob at the same
-#   repo-relative path on `origin/HEAD` (falling back to `origin/main` or
-#   `origin/master`), so a shared checkout can clear already-merged untracked
-#   runs before `git pull --ff-only`.
+# - File write/edit tools (Claude Code: Edit, Write, MultiEdit, NotebookEdit;
+#   Antigravity: edit_file, write_file, write_to_file, replace_file_content,
+#   multi_replace_file_content, sed_file) on a path under .research/lab/checks/.
+# - A shell command (`Bash` or `run_command`) part (split at `;`, `&&`, `||`,
+#   `|` and newlines outside quotes) that runs rm, rmdir, unlink, shred,
+#   truncate, mv, `sed -i`, `perl -i`, `find -delete`, `find -exec rm`, or git
+#   rm, mv, clean, checkout or restore (not `restore --staged` alone), and
+#   names a path under .research/lab/checks (or `checks/` from .research/lab).
+#   After `xargs`, a path named anywhere in the command counts. For direct `rm`
+#   or `unlink` (not via `xargs`), targets are allowed when every operand is an
+#   untracked regular file at `.research/lab/checks/*.jsonl` inside a git
+#   working tree (not tracked in the index or HEAD, not a symlink, not a
+#   directory) whose raw git blob hash matches the committed regular-file blob
+#   at the same repo-relative path on `origin/HEAD` (falling back to
+#   `origin/main` or `origin/master`), so a shared checkout can clear
+#   already-merged untracked runs before `git pull --ff-only`.
 # - cp, install or ln into .research/lab/checks, tee or `dd of=` on it, and a
 #   redirect (`>` or `>>`) into it.
 # - rm, rmdir or `git rm` of a directory that holds stored runs (the checks
 #   directory, .research/lab, .research, or a project root that has them),
 #   also through a glob such as `.research/lab/*`. For rm and rmdir, a target
 #   whose directory and checks directory both resolve under a scratch root
-#   ($TMPDIR, /tmp, /private/tmp, Antigravity brain/*/scratch, or Orca
-#   chat-scratch) and outside $CLAUDE_PROJECT_DIR is allowed, so scratch
+#   ($TMPDIR, /tmp, /private/tmp, Antigravity brain/*/scratch or
+#   artifactDirectoryPath/scratch, or Orca chat-scratch) and outside
+#   $CLAUDE_PROJECT_DIR and Antigravity `workspacePaths` is allowed, so scratch
 #   clones and extracts can be cleaned up.
 # - `find -delete` or `find -exec rm` from such a directory, unless its -name
 #   or -path tests cannot match a run, or it has `-type d`.
@@ -45,42 +63,152 @@
 set -u
 
 command -v jq >/dev/null 2>&1 || exit 0
-# One jq call reads the tool, its directory and its command or path, one per
-# line; the command or path is last, as it can hold newlines. The `.` keeps
-# empty lines at the end.
+# One jq call reads the schema, tool, working directory, tool-level cwd,
+# workspace paths, artifact dir, and command or path, one per line; the command
+# or path is last, as it can hold newlines. The `.` keeps empty lines at the
+# end.
 nl='
 '
-fields=$(jq -r '.tool_name // "", .cwd // "", .tool_input.command // .tool_input.file_path // .tool_input.notebook_path // ""' 2>/dev/null && echo .) || exit 0
+fields=$(jq -r '
+def first_str: map(select(type == "string" and length > 0)) | first // "";
+def one_line: gsub("[\r\n]"; "");
+if type != "object" then empty else
+  (if (.toolCall | type) == "object" or (has("hookEventName") and (has("tool_name") | not))
+   then "antigravity" else "claude" end) as $schema |
+  (if $schema == "antigravity" then
+     (if (.toolCall | type) == "object" then .toolCall else {} end) as $tc |
+     ([$tc.name] | first_str) as $tool |
+     (if ($tc.args | type) == "object" then $tc.args else {} end) as $args |
+     ([.cwd, ((.workspacePaths // []) | if type == "array" then .[0] else null end)] | first_str) as $cwd |
+     (if $tool == "run_command" or $tool == "Bash" then
+        ([$args.Cwd, $args.cwd] | first_str)
+      else "" end) as $tool_cwd |
+     (if $tool == "run_command" or $tool == "Bash" then
+        ([$args.CommandLine, $args.command] | first_str)
+      else
+        ([$args.Path, $args.path, $args.TargetFile, $args.AbsolutePath, $args.target_file, $args.file_path, $args.notebook_path] | first_str)
+      end) as $arg |
+     [$schema, $tool, $cwd, $tool_cwd, $arg]
+   else
+     ([.tool_name] | first_str) as $tool |
+     (if (.tool_input | type) == "object" then .tool_input else {} end) as $args |
+     ([.cwd] | first_str) as $cwd |
+     (if $tool == "Bash" or $tool == "run_command" then
+        ([$args.command, $args.CommandLine] | first_str)
+      else
+        ([$args.file_path, $args.notebook_path, $args.Path, $args.path, $args.TargetFile, $args.AbsolutePath, $args.target_file] | first_str)
+      end) as $arg |
+     [$schema, $tool, $cwd, "", $arg]
+   end) as $r |
+  (if (.workspacePaths | type) == "array" then
+     (.workspacePaths | map(select(type == "string" and length > 0) | gsub("[\r\n\u001f]"; "")) | join("\u001f"))
+   else "" end) as $wps |
+  ([.artifactDirectoryPath] | first_str) as $art |
+  ($r[0] | one_line),
+  ($r[1] | one_line),
+  ($r[2] | one_line),
+  ($r[3] | one_line),
+  $wps,
+  ($art | one_line),
+  $r[4]
+end
+' 2>/dev/null && echo .) || exit 0
 fields=${fields%"$nl".}
+schema=${fields%%"$nl"*}
+case "$schema" in
+    antigravity | claude) ;;
+    *) exit 0 ;;
+esac
+fields=${fields#*"$nl"}
 tool=${fields%%"$nl"*}
 fields=${fields#*"$nl"}
 cwd=${fields%%"$nl"*}
+fields=${fields#*"$nl"}
+tool_cwd=${fields%%"$nl"*}
+fields=${fields#*"$nl"}
+workspace_paths=${fields%%"$nl"*}
+fields=${fields#*"$nl"}
+artifact_dir=${fields%%"$nl"*}
 arg=${fields#*"$nl"}
 
-deny() {
-    msg="Refused: this would delete or edit a stored check run ($1). Stored check runs in .research/lab/checks/ are never deleted or edited (research-factory skill, \"Before reporting done\", step 1). A rerun supersedes an earlier run without removing it: commit every run of the session, superseded ones included. Only a person may remove one, outside the agent."
-    jq -cn --arg m "$msg" '{hookSpecificOutput: {hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: $m}}'
+allow() {
+    if [ "$schema" = antigravity ]; then
+        printf '{"decision":"allow"}\n'
+    fi
     exit 0
 }
 
+deny() {
+    msg="Refused: this would delete or edit a stored check run ($1). Stored check runs in .research/lab/checks/ are never deleted or edited (research-factory skill, \"Before reporting done\", step 1). A rerun supersedes an earlier run without removing it: commit every run of the session, superseded ones included. Only a person may remove one, outside the agent."
+    if [ "$schema" = antigravity ]; then
+        jq -cn --arg m "$msg" '{decision: "deny", reason: $m}'
+    else
+        jq -cn --arg m "$msg" '{hookSpecificOutput: {hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: $m}}'
+    fi
+    exit 0
+}
+
+# $1 without surrounding quotes, with `~` expanded, absolute from $2.
+abs() {
+    a=${1#\'}; a=${a%\'}; a=${a#\"}; a=${a%\"}
+    case "$a" in
+        \~) a=$HOME ;;
+        \~/*) a=$HOME/${a#\~/} ;;
+    esac
+    case "$a" in /*) printf '%s' "$a" ;; *) printf '%s' "$2/$a" ;; esac
+}
+
+# Resolve file tool path $1 from working directory $2, canonicalizing its
+# parent directory when it exists so relative paths, `..`, and directory
+# symlinks resolve cleanly.
+resolve_file_path() {
+    _p=$1
+    case "$_p" in
+        \~) _p=$HOME ;;
+        \~/*) _p=$HOME/${_p#\~/} ;;
+    esac
+    case "$_p" in /*) ;; *) _p="$2/$_p" ;; esac
+    _dir=${_p%/*}
+    _base=${_p##*/}
+    [ -n "$_dir" ] || _dir=/
+    if _real_dir=$(cd -- "$_dir" 2>/dev/null && pwd -P); then
+        printf '%s/%s' "${_real_dir%/}" "$_base"
+    else
+        printf '%s' "$_p"
+    fi
+}
+
 [ -n "$cwd" ] || cwd=$(pwd)
+if [ -n "$tool_cwd" ]; then
+    case "$tool_cwd" in
+        \~) tool_cwd=$HOME ;;
+        \~/*) tool_cwd=$HOME/${tool_cwd#\~/} ;;
+    esac
+    case "$tool_cwd" in
+        /*) cwd=$tool_cwd ;;
+        *) cwd="$cwd/$tool_cwd" ;;
+    esac
+fi
 
 case "$tool" in
-    Edit | Write | MultiEdit | NotebookEdit)
-        case "$arg" in
-            */.research/lab/checks/* | .research/lab/checks/*) deny "$tool $arg" ;;
-        esac
-        exit 0
+    Edit | Write | MultiEdit | NotebookEdit | edit_file | write_file | write_to_file | replace_file_content | multi_replace_file_content | sed_file)
+        if [ -n "$arg" ]; then
+            path=$(resolve_file_path "$arg" "$cwd")
+            case "$path" in
+                */.research/lab/checks/* | .research/lab/checks/*) deny "$tool $arg" ;;
+            esac
+        fi
+        allow
         ;;
-    Bash) ;;
-    *) exit 0 ;;
+    Bash | run_command) ;;
+    *) allow ;;
 esac
 
 cmd=$arg
-[ -n "$cmd" ] || exit 0
+[ -n "$cmd" ] || allow
 # Each refusal below needs one of these words as a command word (also after a
 # `/`), or names .research/lab/checks, so most commands stop here.
-printf '%s\n' "$cmd" | grep -Eq '(^|[[:space:];|&<>/(!{])(rm|rmdir|unlink|shred|truncate|mv|git|sed|perl|find|cp|install|ln|tee|dd)([[:space:];|&<>]|$)|\.research/lab/checks' || exit 0
+printf '%s\n' "$cmd" | grep -Eq '(^|[[:space:];|&<>/(!{])(rm|rmdir|unlink|shred|truncate|mv|git|sed|perl|find|cp|install|ln|tee|dd)([[:space:];|&<>]|$)|\.research/lab/checks' || allow
 
 # The command with `;`, `|`, `&`, `<` and `>` inside quotes replaced by
 # spaces, so that quoted text is not split or read as a redirect.
@@ -95,16 +223,6 @@ masked=$(printf '%s\n' "$cmd" | awk -v sq="'" '{
     }
     print out
 }')
-
-# $1 without surrounding quotes, with `~` expanded, absolute from $2.
-abs() {
-    a=${1#\'}; a=${a%\'}; a=${a#\"}; a=${a%\"}
-    case "$a" in
-        \~) a=$HOME ;;
-        \~/*) a=$HOME/${a#\~/} ;;
-    esac
-    case "$a" in /*) printf '%s' "$a" ;; *) printf '%s' "$2/$a" ;; esac
-}
 
 # A leading `cd <dir> &&` or `cd <dir>;` moves the working directory.
 first=$(printf '%s' "$masked" | sed -nE '1s/^[[:space:]]*cd[[:space:]]+([^;&|[:space:]]+)[[:space:]]*(&&|;).*/\1/p')
@@ -180,24 +298,49 @@ is_under_brain_scratch() {
     return 1
 }
 
+# True when resolved directory $1 overlaps protected project root $2 (equal,
+# inside it, or an ancestor of it).
+overlaps_project_root() {
+    [ -n "$2" ] || return 1
+    _proj=$(cd -- "$2" 2>/dev/null && pwd -P) || return 1
+    [ -n "$_proj" ] || return 1
+    [ "$1" = "$_proj" ] && return 0
+    [ "$_proj" = / ] && return 0
+    case "$1" in "$_proj"/*) return 0 ;; esac
+    case "$_proj" in "$1"/*) return 0 ;; esac
+    return 1
+}
+
 # Whether resolved directory $1 lies strictly under an allowed scratch root
-# ($TMPDIR, /tmp, /private/tmp, Antigravity brain/*/scratch, or Orca
-# chat-scratch) and outside $CLAUDE_PROJECT_DIR.
+# ($TMPDIR, /tmp, /private/tmp, Antigravity brain/*/scratch or
+# artifactDirectoryPath/scratch, or Orca chat-scratch) and outside
+# $CLAUDE_PROJECT_DIR and Antigravity workspacePaths.
 is_scratch_dir() {
     _t=$1
     [ -n "$_t" ] || return 1
     if [ -n "${CLAUDE_PROJECT_DIR:-}" ]; then
-        _proj=$(cd "$CLAUDE_PROJECT_DIR" 2>/dev/null && pwd -P) || _proj=""
-        if [ -n "$_proj" ]; then
-            [ "$_t" = "$_proj" ] && return 1
-            [ "$_proj" = / ] && return 1
-            case "$_t" in "$_proj"/*) return 1 ;; esac
-            case "$_proj" in "$_t"/*) return 1 ;; esac
-        fi
+        overlaps_project_root "$_t" "$CLAUDE_PROJECT_DIR" && return 1
+    fi
+    if [ -n "${workspace_paths:-}" ]; then
+        _us=$(printf '\037')
+        _ws_old_ifs=$IFS
+        IFS=$_us
+        # shellcheck disable=SC2086
+        for _wp in $workspace_paths; do
+            IFS=$_ws_old_ifs
+            if overlaps_project_root "$_t" "$_wp"; then
+                return 1
+            fi
+            IFS=$_us
+        done
+        IFS=$_ws_old_ifs
     fi
     is_under_resolved "$_t" "${TMPDIR:-}" && return 0
     is_under_resolved "$_t" /tmp && return 0
     is_under_resolved "$_t" /private/tmp && return 0
+    if [ -n "${artifact_dir:-}" ]; then
+        is_under_resolved "$_t" "$artifact_dir/scratch" && return 0
+    fi
     if [ -n "${ANTIGRAVITY_APP_DATA_DIR:-}" ]; then
         is_under_brain_scratch "$_t" "$ANTIGRAVITY_APP_DATA_DIR/brain" && return 0
     fi
@@ -519,4 +662,4 @@ scan() {
 }
 hit=$(printf '%s\n' "$parts" | scan)
 [ -z "$hit" ] || deny "$hit"
-exit 0
+allow

@@ -94,7 +94,7 @@ Commit `.agents/hooks.json` at the repository root. Hook commands run with `.age
 }
 ```
 
-Projects that also run `lab brief`, worktree seeding, or `guard-check-runs.sh` from `.agents/hooks.json` can dispatch those events through a single project script (such as `.agents/scripts/antigravity-hook.sh`).
+Projects that also run `lab brief` or worktree seeding from `.agents/hooks.json` can dispatch those `SessionStart`/`Stop` events through a single project script (such as `.agents/scripts/antigravity-hook.sh`); `guard-check-runs.sh` accepts Antigravity `PreToolUse` payloads natively and can be wired directly without a bridge script.
 
 ### Orca worktree setup
 
@@ -155,7 +155,7 @@ Two other deliveries are in this skill, off by default; E4 found no gain from ei
 
 `scripts/guard-check-runs.sh` guards `.research/lab/checks/` from accidental deletion or edits (needs `jq`): `rm`, `mv`, `sed -i`, `find -delete`, `cp`, `tee` or a redirect onto a run, `git rm`, `git checkout` or `git restore` on a run, `rm -r` or `find -delete` from a directory that holds runs (also through a glob, while still allowing cleanup under scratch roots such as `$TMPDIR`, Antigravity `brain/*/scratch`, and Orca `chat-scratch`), `git clean` while a run is untracked, and file edits. Its message names this rule. It reads commands as text, so it guards against mistakes, not against intent.
 
-- **Antigravity (CLI, Orca, and T3)** — register a `PreToolUse` hook in `.agents/hooks.json` with matcher `run_command|edit_file|write_file` pointing at a small bridge script that maps Antigravity's camelCase `toolCall` (`name`, `args.CommandLine` / `args.Path`) to `guard-check-runs.sh`'s `tool_name` / `tool_input` stdin JSON and translates a `"deny"` `permissionDecision` back to `{"decision": "deny", "reason": "..."}` (emitting `{"decision": "allow"}` otherwise).
+- **Antigravity (CLI, Orca, and T3)** — wire `scripts/guard-check-runs.sh` directly as a `PreToolUse` hook in `.agents/hooks.json` with matcher `run_command|edit_file|write_file` (`"command": "sh <skill dir>/scripts/guard-check-runs.sh"`; remember `.agents/hooks.json` runs commands with `.agents/` as working directory, e.g. `sh ../.claude/skills/research-factory/scripts/guard-check-runs.sh` or `sh ./skills/research-factory/scripts/guard-check-runs.sh`). It natively handles Antigravity's camelCase `toolCall` payloads (`CommandLine`/`Path`, `cwd`, `workspacePaths`, `artifactDirectoryPath`) and emits `{"decision":"deny","reason":"..."}` or `{"decision":"allow"}` without a per-repo adapter shim.
 - **Claude Code** — wire `scripts/guard-check-runs.sh` directly as a `PreToolUse` hook in `.claude/settings.json` with matcher `Bash|Edit|Write|MultiEdit|NotebookEdit` (`"command": "sh <skill dir>/scripts/guard-check-runs.sh"`).
 
 ## Reporting
