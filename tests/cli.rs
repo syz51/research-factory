@@ -1138,3 +1138,112 @@ fn check_validates_lessons_and_stores_no_run_when_invalid() {
     .unwrap();
     assert_eq!(header["dirty"], false, "{header}");
 }
+
+#[test]
+fn check_no_store_runs_checks_and_writes_no_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let ceiling = dir.path();
+    let d = &ceiling.join("repo");
+    std::fs::create_dir_all(d).unwrap();
+    git(d, ceiling, &["init", "-q", "-b", "main"]);
+    project(d);
+    std::fs::write(d.join("doc.md"), "line 1\n").unwrap();
+    std::fs::write(d.join("f.jsonl"), errors(&[1])).unwrap();
+    git(d, ceiling, &["add", "-A"]);
+    git(d, ceiling, &["commit", "-qm", "init"]);
+
+    // Plain `lab check --no-store` prints findings, returns exit 1, and does not create checks dir.
+    let (out, new) = check_stores(d, ceiling, &["--no-store"]);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    assert!(new.is_empty(), "{new:?}");
+    assert!(
+        !d.join(".research/lab/checks").exists(),
+        "--no-store must not create .research/lab/checks"
+    );
+    let text = stdout(&out);
+    assert!(text.contains("1 error(s):"), "{text}");
+    assert!(text.contains("quote 1 missing"), "{text}");
+    assert!(text.contains("not stored: --no-store"), "{text}");
+
+    // Store one run, set baseline, and commit so `main` is clean.
+    let (stored, new) = check_stores(d, ceiling, &[]);
+    assert_eq!((stored.status.code(), new.len()), (Some(1), 1));
+    let set = isolated(&mut Command::new(env!("CARGO_BIN_EXE_lab")), ceiling)
+        .args(["baseline", "set", "--note", "backlog"])
+        .current_dir(d)
+        .output()
+        .expect("baseline set");
+    assert!(set.status.success(), "{}", stderr(&set));
+    git(d, ceiling, &["add", ".research/lab"]);
+    git(d, ceiling, &["commit", "-qm", "store baseline"]);
+
+    // `--new-only --no-store` passes on baselined errors and writes no run.
+    let (ok, new) = check_stores(d, ceiling, &["--new-only", "--no-store"]);
+    assert_eq!(
+        (ok.status.code(), new.len()),
+        (Some(0), 0),
+        "{}{}",
+        stdout(&ok),
+        stderr(&ok)
+    );
+    assert!(
+        stdout(&ok).contains("not stored: --no-store"),
+        "{}",
+        stdout(&ok)
+    );
+
+    // `--new-only --no-store` fails on a new error outside baseline, prints delta, and writes no run.
+    std::fs::write(d.join("f.jsonl"), errors(&[1, 2])).unwrap();
+    let (fail, new) = check_stores(d, ceiling, &["--new-only", "--no-store"]);
+    assert_eq!((fail.status.code(), new.len()), (Some(1), 0));
+    let fail_text = stdout(&fail);
+    assert!(
+        fail_text.contains("1 error(s) not in the baseline"),
+        "{fail_text}"
+    );
+    assert!(fail_text.contains("quote 2 missing"), "{fail_text}");
+    assert!(fail_text.contains("not stored: --no-store"), "{fail_text}");
+
+    // `--new-only --no-store` also runs the merge-base change gate without storing a run.
+    let warn = r#"{"schema":"rf.finding/1","tool":"claimcheck","rule":"uncited-claim","severity":"warn","subject":"doc.md:2","message":"added warning"}"#;
+    std::fs::write(d.join("doc.md"), "line 1\nline 2\n").unwrap();
+    std::fs::write(d.join("f.jsonl"), format!("{}\n{warn}\n", errors(&[1]))).unwrap();
+    let (change_fail, new) = check_stores(d, ceiling, &["--new-only", "--no-store"]);
+    assert_eq!(
+        (change_fail.status.code(), new.len()),
+        (Some(1), 0),
+        "{}{}",
+        stdout(&change_fail),
+        stderr(&change_fail)
+    );
+    let change_text = stdout(&change_fail);
+    assert!(
+        change_text.contains("1 error(s) or warning(s) the change adds to the files it touches:"),
+        "{change_text}"
+    );
+    assert!(change_text.contains("added warning"), "{change_text}");
+    assert!(
+        change_text.contains("not stored: --no-store"),
+        "{change_text}"
+    );
+
+    // `--no-store` conflicts with `--at` in either order and writes no run.
+    for args in [
+        &["--no-store", "--at", "HEAD"][..],
+        &["--at", "HEAD", "--no-store"][..],
+    ] {
+        let (conflict, new) = check_stores(d, ceiling, args);
+        assert_eq!(
+            (conflict.status.code(), new.len()),
+            (Some(2), 0),
+            "{args:?}: {}{}",
+            stdout(&conflict),
+            stderr(&conflict)
+        );
+        let err = stderr(&conflict);
+        assert!(
+            err.contains("--no-store") && err.contains("--at"),
+            "{args:?}: {err}"
+        );
+    }
+}

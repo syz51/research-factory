@@ -671,13 +671,23 @@ pub struct Delta {
     pub resolved: BTreeSet<String>,
 }
 
+/// Why a `lab check` run was not written under `<state_dir>/lab/checks/`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NotStored {
+    /// `--no-store` was requested for a read-only run.
+    Requested,
+    /// The run repeated the newest stored run (`run.path`), with this many
+    /// differing info findings.
+    Repeated { differing_info: usize },
+}
+
 pub struct Report {
-    /// The run; when it was not stored, its `path` is the stored run it repeats.
+    /// The run; when `not_stored` is `Some(NotStored::Repeated { .. })`, its
+    /// `path` is the stored run it repeats; when `Some(NotStored::Requested)`,
+    /// its `path` is empty.
     pub run: Run,
-    /// `None` when the run was stored. When it repeats the newest stored run
-    /// (see `repeats`) and was not stored, the number of findings that are
-    /// in one of the two runs and not in the other.
-    pub not_stored: Option<usize>,
+    /// `None` when the run was stored.
+    pub not_stored: Option<NotStored>,
     /// Per check that ran: the change since that check's baseline, or `None`
     /// when it has no baseline.
     pub delta: BTreeMap<String, Option<Delta>>,
@@ -986,10 +996,14 @@ fn version_of(project: &Project, root: &Path, argv: &[String]) -> Result<String,
 pub fn run(project: &Project, only: &[String]) -> Result<Report, String> {
     let specs = select(project, only)?;
     crate::lessons::load(&project.lessons_dir())?;
-    run_selected(project, &specs)
+    run_selected(project, &specs, true)
 }
 
-pub(crate) fn run_selected(project: &Project, specs: &[&CheckSpec]) -> Result<Report, String> {
+pub(crate) fn run_selected(
+    project: &Project,
+    specs: &[&CheckSpec],
+    store: bool,
+) -> Result<Report, String> {
     let baseline = Baseline::load(project)?;
     let at = finding::now();
     // `dirty` is the work tree's state when the run starts, so `git status`
@@ -1019,9 +1033,13 @@ pub(crate) fn run_selected(project: &Project, specs: &[&CheckSpec]) -> Result<Re
         (None, None)
     });
     if let Some(fallback) = &fallback {
-        // Any doubt stores the run, as when the main checkout cannot be found.
+        // Any doubt stores the run (unless `--no-store`), as when the main checkout cannot be found.
         let lacking = lacking_inputs(project, specs, &ran.items, fallback).unwrap_or_else(|e| {
-            eprintln!("lab: {e}; the run is stored");
+            if store {
+                eprintln!("lab: {e}; the run is stored");
+            } else {
+                eprintln!("lab: {e}");
+            }
             BTreeSet::new()
         });
         if !lacking.is_empty() {
@@ -1045,30 +1063,49 @@ pub(crate) fn run_selected(project: &Project, specs: &[&CheckSpec]) -> Result<Re
         replayed: false,
         checks: Vec::new(),
     };
-    let same = repeats(project, &header, &ran).unwrap_or_else(|e| {
-        eprintln!("lab: the run is stored, since the newest stored run could not be read: {e}");
-        None
-    });
-    let (run, not_stored) = match same {
-        Some((path, differing)) => {
-            let Ran {
-                outcomes,
-                items,
-                measures,
-            } = ran;
-            let header = RunHeader {
-                checks: outcomes,
-                ..header
-            };
-            let run = Run {
-                path,
-                header,
-                items,
-                measures,
-            };
-            (run, Some(differing))
+    let (run, not_stored) = if !store {
+        let Ran {
+            outcomes,
+            items,
+            measures,
+        } = ran;
+        let header = RunHeader {
+            checks: outcomes,
+            ..header
+        };
+        let run = Run {
+            path: PathBuf::new(),
+            header,
+            items,
+            measures,
+        };
+        (run, Some(NotStored::Requested))
+    } else {
+        let same = repeats(project, &header, &ran).unwrap_or_else(|e| {
+            eprintln!("lab: the run is stored, since the newest stored run could not be read: {e}");
+            None
+        });
+        match same {
+            Some((path, differing_info)) => {
+                let Ran {
+                    outcomes,
+                    items,
+                    measures,
+                } = ran;
+                let header = RunHeader {
+                    checks: outcomes,
+                    ..header
+                };
+                let run = Run {
+                    path,
+                    header,
+                    items,
+                    measures,
+                };
+                (run, Some(NotStored::Repeated { differing_info }))
+            }
+            None => (store_run(project, header, ran)?, None),
         }
-        None => (store_run(project, header, ran)?, None),
     };
     let mut delta = BTreeMap::new();
     for outcome in run.header.checks.iter().filter(|c| c.ran()) {
@@ -2027,6 +2064,48 @@ Body.
         assert_eq!(
             format_timeout(std::time::Duration::from_millis(200)),
             "200 ms"
+        );
+    }
+
+    #[test]
+    fn no_store_runs_checks_computes_delta_and_writes_no_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = project(dir.path(), &emit_script(dir.path(), &[FINDING_A], 1, false));
+        let specs = select(&p, &[]).unwrap();
+
+        let dry = run_selected(&p, &specs, false).unwrap();
+        assert_eq!(dry.not_stored, Some(NotStored::Requested));
+        assert!(dry.run.path.as_os_str().is_empty());
+        assert_eq!(dry.run.header.checks[0].findings, 1);
+        assert_eq!(dry.delta["x"], None);
+        assert!(
+            !p.checks_dir().exists(),
+            "--no-store must not create the checks directory"
+        );
+
+        // Store one run and accept it as baseline, then run --no-store with a new finding.
+        let stored = run(&p, &[]).unwrap();
+        assert_eq!(stored.not_stored, None);
+        let mut b = Baseline::load(&p).unwrap();
+        b.set(&history(&p).unwrap(), &select(&p, &[]).unwrap(), "accept")
+            .unwrap();
+        b.save(&p).unwrap();
+
+        let measure = r#"{"schema":"rf.measure/1","tool":"t","unit":"sentence","count":3}"#;
+        let p = project(
+            dir.path(),
+            &emit_script(dir.path(), &[FINDING_B, measure], 0, false),
+        );
+        let specs = select(&p, &[]).unwrap();
+        let dry = run_selected(&p, &specs, false).unwrap();
+        assert_eq!(dry.not_stored, Some(NotStored::Requested));
+        assert_eq!(dry.run.measures.len(), 1);
+        let delta = dry.delta["x"].clone().unwrap();
+        assert_eq!((delta.new.len(), delta.resolved.len()), (1, 1));
+        assert_eq!(
+            history(&p).unwrap().len(),
+            1,
+            "--no-store must not add a stored run"
         );
     }
 }

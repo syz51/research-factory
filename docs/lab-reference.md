@@ -39,9 +39,11 @@ Check names must be unique. A check's program with a directory part, such as `sc
 
 ## Checks, replay, and baselines
 
-### `lab check [--only NAME] [--new-only] [--verbose]`
+### `lab check [--only NAME] [--new-only] [--no-store] [--verbose]`
 
 Runs the configured checks, stores the findings under `<state_dir>/lab/checks/` with the git commit and whether the work tree was dirty, stores the `rf.measure/1` records of checkers run with `--measure` and each checker's version, prints each check's counts with the findings new and resolved relative to its baseline, lists the errors that fail the gate, and prints a notice when the reference registry has attached texts left out of `lab search --in texts` as alternate extractions. Before running the checks, it validates every lesson file in `[lab] lessons_dir` with the same parser as `lab retro`, exiting `2` without storing a run if any lesson file is invalid.
+
+`--no-store` runs the checks, prints findings and baseline/`--new-only` deltas, and exits with the same status code without creating or writing a file under `<state_dir>/lab/checks/` (printing `not stored: --no-store`). It conflicts with `--at`. Use `--no-store` for read-only verification in shared main checkouts (for example after a checker upgrade or on a commit without a clean stored run) where writing an untracked check run file would dirty the checkout; before committing changes or opening a PR, run `lab check` / `lab check --new-only` without `--no-store` so the stored run is committed with the text it checked.
 
 Exits `1` on:
 
