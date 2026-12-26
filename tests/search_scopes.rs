@@ -1345,3 +1345,65 @@ fn a_searched_scope_sets_the_scale_of_the_others_and_the_index_its_statistics() 
         bm25(&with_board, "docs/a.md#L1-L3")
     );
 }
+
+#[test]
+fn texts_scope_returns_more_than_100_passages_and_counts_more_within_scope() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    write(d, "research.toml", CONFIG);
+    // Notes also match `匈奴`, so `--in texts` must not count them in `more`.
+    for i in 0..5 {
+        write(
+            d,
+            &format!("docs/n{i}.md"),
+            &format!("# 筆記 {i}\n\n此處亦言匈奴事 {i}。\n"),
+        );
+    }
+    let mut entries = Vec::new();
+    for i in 0..125 {
+        let rel = format!("sources/texts/kr{i:03}.txt");
+        write(d, &rel, &format!("卷{i}：匈奴入塞第{i}條。\n"));
+        entries.push(
+            serde_json::json!({
+                "key": format!("kr{i:03}"),
+                "title": format!("史記卷{i}"),
+                "texts": [{"path": rel, "extraction": "plain"}]
+            })
+            .to_string(),
+        );
+    }
+    write(d, "references.jsonl", &(entries.join("\n") + "\n"));
+    // Index `notes` first so `index.db` holds both scopes and `--in texts`
+    // must filter `notes` out of both hits and `more`.
+    assert_eq!(hits(&json(d, &["--in", "notes", "匈奴"])).len(), 5);
+
+    let shown = |text: &str| text.lines().filter(|l| l.contains("#L")).count();
+    for (limit, expected_hits, expected_more) in [
+        ("50", 50, 75),
+        ("100", 100, 25),
+        ("101", 101, 24),
+        ("1000", 125, 0),
+    ] {
+        let report = json(d, &["--in", "texts", "--limit", limit, "匈奴"]);
+        assert_eq!(report["state"], "hits", "limit {limit}");
+        assert_eq!(hits(&report).len(), expected_hits, "limit {limit}");
+        assert_eq!(report["more"], expected_more, "limit {limit}");
+        assert!(
+            hits(&report).iter().all(|h| h["scope"] == "texts"),
+            "limit {limit}"
+        );
+
+        let text = search(d, &["--in", "texts", "--limit", limit, "匈奴"]);
+        assert_eq!(shown(&text), expected_hits, "text limit {limit}");
+        if expected_more > 0 {
+            assert!(
+                text.contains(&format!(
+                    "{expected_more} more hit(s): add a word, or pass --limit 125."
+                )),
+                "text limit {limit}: {text}"
+            );
+        } else {
+            assert!(!text.contains("more hit(s)"), "text limit {limit}: {text}");
+        }
+    }
+}
