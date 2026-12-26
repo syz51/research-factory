@@ -722,7 +722,9 @@ fn archive_check_warns_about_a_new_record_on_a_known_topic() {
         .collect();
     assert_eq!(similar.len(), 1, "{findings:?}");
     assert_eq!(similar[0]["severity"], "warn");
-    assert!(similar[0]["message"].as_str().unwrap().contains("D002"));
+    let msg = similar[0]["message"].as_str().unwrap();
+    assert!(msg.contains("D002"), "{msg}");
+    assert!(msg.contains("distinct_from"), "{msg}");
 
     let broken = CONFIG.replace(
         "thesaurus = \"docs/thesaurus.txt\"",
@@ -733,4 +735,189 @@ fn archive_check_warns_about_a_new_record_on_a_known_topic() {
     let text = stdout(&o);
     assert!(text.contains("similar-skipped"), "{text}");
     assert!(!text.contains("\"rule\":\"similar-skipped\",\"severity\":\"error\""));
+}
+
+// 4. Linking a matched record (Markdown link or front-matter relation) or
+// keeping both on purpose (`distinct_from`) clears `similar-record` in both
+// `lab archive check` and `lab check --new-only`.
+#[test]
+fn similar_record_cleared_by_link_relation_or_distinct_from() {
+    let dir = tempfile::tempdir().unwrap();
+    let ceiling = dir.path();
+    let d = &ceiling.join("repo");
+    std::fs::create_dir_all(d).unwrap();
+    let lab_bin = env!("CARGO_BIN_EXE_lab");
+    let cfg = format!(
+        "{CONFIG}\n[[lab.checks]]\nname = \"archive\"\nrun = [\"{lab_bin}\", \"archive\", \"check\", \"--format\", \"jsonl\"]\n"
+    );
+    write(d, "research.toml", &cfg);
+    write(d, ".gitignore", ".research/\n");
+    write(
+        d,
+        "docs/START.md",
+        "# Project Start\n\nBM25 lexical baseline overview for the pilot.\n",
+    );
+    write(
+        d,
+        "docs/decisions/D001-use-tfidf.md",
+        "---\ntitle: Use TF-IDF\nstatus: superseded\nsuperseded_by: D002\n---\n# D001\n\nThe first-stage retriever is TF-IDF.\n",
+    );
+    write(d, "docs/decisions/D002-use-bm25.md", D002);
+    write(
+        d,
+        "docs/history/01-2026-10-02-start.md",
+        "# Start of the project\n\nWe began.\n",
+    );
+
+    let isolated = |cmd: &mut Command| {
+        cmd.current_dir(d)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CEILING_DIRECTORIES", ceiling)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .env_remove("LAB_SESSION")
+            .env_remove("CLAUDE_CODE_SESSION_ID");
+    };
+    let git = |args: &[&str]| {
+        let mut cmd = Command::new("git");
+        cmd.args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+            .args(args);
+        isolated(&mut cmd);
+        let o = cmd.output().expect("run git");
+        assert!(o.status.success(), "git {args:?}: {}", stderr(&o));
+    };
+    let run_lab = |args: &[&str]| {
+        let mut cmd = Command::new(lab_bin);
+        cmd.args(args);
+        isolated(&mut cmd);
+        cmd.output().expect("run lab")
+    };
+    let similar_findings = || -> Vec<Value> {
+        let o = run_lab(&["archive", "check", "--format", "jsonl"]);
+        stdout(&o)
+            .lines()
+            .map(|l| serde_json::from_str::<Value>(l).unwrap())
+            .filter(|f| f["rule"] == "similar-record")
+            .collect()
+    };
+
+    assert_eq!(run_lab(&["archive", "update"]).status.code(), Some(0));
+    git(&["init", "-q", "-b", "main"]);
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "fixture"]);
+
+    // 1. Genuinely unlinked duplicate triggers `similar-record` and fails `lab check --new-only`.
+    let d003_path = "docs/decisions/D003-bm25-again.md";
+    write(d, d003_path, D003);
+    git(&["add", d003_path]);
+    assert_eq!(run_lab(&["archive", "update"]).status.code(), Some(0));
+    let findings = similar_findings();
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    let msg = findings[0]["message"].as_str().unwrap();
+    assert!(
+        msg.contains("D002") && msg.contains("docs/START.md"),
+        "{msg}"
+    );
+    let gate = run_lab(&["check", "--new-only"]);
+    assert_eq!(gate.status.code(), Some(1), "{}", stdout(&gate));
+    assert!(
+        stdout(&gate).contains("similar-record"),
+        "{}",
+        stdout(&gate)
+    );
+
+    // 2. Linking or naming an unrelated record (`D001`) does not clear `D002` or `docs/START.md`.
+    write(
+        d,
+        d003_path,
+        "---\ntitle: BM25 lexical baseline again\nstatus: proposed\ndistinct_from: [D001]\n---\n# D003\n\nSee [D001](D001-use-tfidf.md).\n",
+    );
+    let findings = similar_findings();
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    let msg = findings[0]["message"].as_str().unwrap();
+    assert!(
+        msg.contains("D002") && msg.contains("docs/START.md"),
+        "{msg}"
+    );
+
+    // 3. Partial clearing: linking only `D002` clears `D002` while leaving `docs/START.md`.
+    write(
+        d,
+        d003_path,
+        "---\ntitle: BM25 lexical baseline again\nstatus: proposed\n---\n# D003\n\nBuilds on [D002](D002-use-bm25.md#why).\n",
+    );
+    let findings = similar_findings();
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    let msg = findings[0]["message"].as_str().unwrap();
+    assert!(!msg.contains("D002"), "{msg}");
+    assert!(msg.contains("docs/START.md"), "{msg}");
+
+    // 4. Linking all matched records via Markdown links clears both checks.
+    write(
+        d,
+        d003_path,
+        "---\ntitle: BM25 lexical baseline again\nstatus: proposed\n---\n# D003\n\nBuilds on [D002](D002-use-bm25.md) and [Start](../START.md).\n",
+    );
+    assert!(similar_findings().is_empty());
+    let gate = run_lab(&["check", "--new-only"]);
+    assert_eq!(
+        gate.status.code(),
+        Some(0),
+        "{}{}",
+        stdout(&gate),
+        stderr(&gate)
+    );
+
+    // 5. Front-matter relation (`decisions`) + `distinct_from` by path clears both checks.
+    write(
+        d,
+        d003_path,
+        "---\ntitle: BM25 lexical baseline again\nstatus: proposed\ndecisions: [D002]\ndistinct_from: [docs/START.md]\n---\n# D003\n\nA second look.\n",
+    );
+    assert!(similar_findings().is_empty());
+    let gate = run_lab(&["check", "--new-only"]);
+    assert_eq!(
+        gate.status.code(),
+        Some(0),
+        "{}{}",
+        stdout(&gate),
+        stderr(&gate)
+    );
+
+    // 6. Front-matter `supersedes` also counts as a relation clearing `D002`.
+    write(
+        d,
+        d003_path,
+        "---\ntitle: BM25 lexical baseline again\nstatus: proposed\nsupersedes: [D002]\ndistinct_from: docs/START.md\n---\n# D003\n\nReplaces BM25.\n",
+    );
+    assert!(similar_findings().is_empty());
+
+    // 7. Keeping both on purpose with `distinct_from` (id + relative path) clears both checks
+    // and stays clean after committing.
+    write(
+        d,
+        d003_path,
+        "---\ntitle: BM25 lexical baseline again\nstatus: proposed\ndistinct_from: [D002, ../START.md]\n---\n# D003\n\nIntentionally separate.\n",
+    );
+    assert!(similar_findings().is_empty());
+    let gate = run_lab(&["check", "--new-only"]);
+    assert_eq!(
+        gate.status.code(),
+        Some(0),
+        "{}{}",
+        stdout(&gate),
+        stderr(&gate)
+    );
+    git(&["add", d003_path, "docs/decisions/INDEX.md"]);
+    git(&["commit", "-q", "-m", "add D003 kept distinct"]);
+    let gate = run_lab(&["check", "--new-only"]);
+    assert_eq!(
+        gate.status.code(),
+        Some(0),
+        "{}{}",
+        stdout(&gate),
+        stderr(&gate)
+    );
 }

@@ -69,6 +69,8 @@ pub struct Meta {
     pub decisions: Vec<String>,
     pub evidence: Vec<String>,
     pub tags: Vec<String>,
+    /// Record ids or paths kept alongside this record on purpose (`distinct_from`).
+    pub distinct_from: Vec<String>,
     /// The board tasks the record belongs to (`task`).
     pub tasks: Vec<String>,
     pub kind: Option<String>,
@@ -179,6 +181,7 @@ pub fn parse(yaml: &[u8], statuses: &[String]) -> Result<Meta, Invalid> {
         decisions: list("decisions")?,
         evidence: list("evidence")?,
         tags: list("tags")?,
+        distinct_from: list("distinct_from")?,
     };
     if let Some(d) = &meta.date
         && !valid_date(d)
@@ -252,7 +255,7 @@ mod tests {
     #[test]
     fn parses_known_fields_and_accepts_scalars_as_lists() {
         let m = parse(
-            b"id: D002\ntitle: Use BM25\ndate: 2026-11-07\nstatus: current\nsupersedes: D001\naliases: [bm25, lexical]\nother: {a: 1}\n",
+            b"id: D002\ntitle: Use BM25\ndate: 2026-11-07\nstatus: current\nsupersedes: D001\naliases: [bm25, lexical]\ndistinct_from: [D003, docs/START.md]\nother: {a: 1}\n",
             &statuses(),
         )
         .unwrap();
@@ -260,6 +263,7 @@ mod tests {
         assert_eq!(m.date.as_deref(), Some("2026-11-07"));
         assert_eq!(m.supersedes, ["D001"]);
         assert_eq!(m.aliases, ["bm25", "lexical"]);
+        assert_eq!(m.distinct_from, ["D003", "docs/START.md"]);
         assert_eq!(parse(b"", &statuses()).unwrap(), Meta::default());
     }
 
@@ -294,6 +298,7 @@ mod tests {
         assert!(err("date: 2026-02-30\n").contains("YYYY-MM-DD"));
         assert!(err("status: done\n").contains("not one of: current, superseded"));
         assert!(err("tags: [a, [b]]\n").contains("`tags`"));
+        assert!(err("distinct_from: 7\n").contains("`distinct_from`"));
         assert!(err("- a\n").contains("mapping"));
         let bad = parse(b"id: x\ntitle: [unclosed\n", &statuses()).unwrap_err();
         assert!(bad.message.contains("not valid YAML"), "{}", bad.message);
