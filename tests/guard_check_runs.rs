@@ -826,3 +826,482 @@ fn rm_still_refuses_non_matching_tracked_symlink_dir_and_mixed_runs() {
     write(&np, untracked, "{}\n");
     assert!(refusal(nc, &bash(&np, &format!("rm {untracked}"))).is_some());
 }
+
+/// Run the hook with an Antigravity PreToolUse payload and assert the strict
+/// protojson output contract (`{"decision":"allow"}` or
+/// `{"decision":"deny","reason":"..."}`, exit 0). Returns `None` on allow and
+/// `Some(reason)` on deny.
+fn agy_refusal_env(ceiling: &Path, env: &[(&str, Option<&Path>)], event: &Value) -> Option<String> {
+    let mut cmd = Command::new("sh");
+    isolated(&mut cmd, ceiling);
+    for (k, v) in env {
+        match v {
+            Some(path) => {
+                cmd.env(k, path);
+            }
+            None => {
+                cmd.env_remove(k);
+            }
+        }
+    }
+    let mut child = cmd
+        .arg(HOOK)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(event.to_string().as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        !stdout.trim().is_empty(),
+        "Antigravity payload must emit a JSON decision object, got empty stdout"
+    );
+    let v: Value = serde_json::from_str(&stdout).unwrap_or_else(|e| {
+        panic!("Antigravity output was not valid JSON ({e}): {stdout:?}");
+    });
+    let obj = v.as_object().expect("JSON object");
+    match obj.get("decision").and_then(Value::as_str) {
+        Some("allow") => {
+            assert_eq!(obj.len(), 1, "unexpected keys in allow response: {v}");
+            None
+        }
+        Some("deny") => {
+            assert_eq!(obj.len(), 2, "unexpected keys in deny response: {v}");
+            let reason = obj
+                .get("reason")
+                .and_then(Value::as_str)
+                .expect("deny response must include string reason");
+            assert!(!reason.is_empty());
+            Some(reason.to_string())
+        }
+        other => panic!("unexpected Antigravity decision {other:?}: {v}"),
+    }
+}
+
+fn agy_refusal(ceiling: &Path, event: &Value) -> Option<String> {
+    // Deliberately does NOT set CLAUDE_PROJECT_DIR: Antigravity relies on
+    // workspacePaths in the payload instead.
+    agy_refusal_env(ceiling, &[], event)
+}
+
+fn agy_run_command(cwd: &Path, workspaces: &[&Path], command: &str) -> Value {
+    json!({
+        "hookEventName": "PreToolUse",
+        "cwd": cwd,
+        "workspacePaths": workspaces,
+        "toolCall": {
+            "id": "toolu_01",
+            "name": "run_command",
+            "args": { "CommandLine": command }
+        }
+    })
+}
+
+fn agy_tool(tool: &str, cwd: &Path, workspaces: &[&Path], args: Value) -> Value {
+    json!({
+        "hookEventName": "PreToolUse",
+        "cwd": cwd,
+        "workspacePaths": workspaces,
+        "toolCall": {
+            "id": "toolu_02",
+            "name": tool,
+            "args": args
+        }
+    })
+}
+
+#[test]
+fn antigravity_pretooluse_refuses_deletes_and_edits_and_allows_safe_calls() {
+    let dir = tempfile::tempdir().unwrap();
+    let c = dir.path();
+    let p = project(c);
+    let ws = [p.as_path()];
+    let run = ".research/lab/checks/20261112T000000.000Z.jsonl";
+
+    // Refused run_command calls.
+    let reason = agy_refusal(c, &agy_run_command(&p, &ws, &format!("rm {run}")))
+        .expect("run_command rm is refused");
+    assert!(reason.contains("never deleted or edited"), "{reason}");
+    assert!(
+        reason.contains("commit every run of the session"),
+        "{reason}"
+    );
+
+    for command in [
+        format!("rm -f {run}"),
+        format!("sed -i '' 's/a/b/' {run} && git add -A"),
+        format!("git rm -q {run}"),
+        format!("git checkout -- {run}"),
+        format!("mv {run} /tmp/old.jsonl"),
+        format!("echo '{{}}' > {run}"),
+        "ls .research/lab/checks/*.jsonl | xargs rm".to_string(),
+        "find .research/lab/checks -name '*.jsonl' -delete".to_string(),
+        "rm -rf .research".to_string(),
+        format!("rm -rf {}", p.display()),
+        "cd .research/lab && rm checks/20261112T000000.000Z.jsonl".to_string(),
+        "ls\nrm -rf .research".to_string(),
+    ] {
+        assert!(
+            agy_refusal(c, &agy_run_command(&p, &ws, &command)).is_some(),
+            "Antigravity run_command not refused: {command}"
+        );
+    }
+
+    // Lowercase `command` arg fallback on `run_command`.
+    assert!(
+        agy_refusal(
+            c,
+            &agy_tool(
+                "run_command",
+                &p,
+                &ws,
+                json!({"command": format!("rm {run}")})
+            )
+        )
+        .is_some()
+    );
+
+    // Per-call `Cwd` arg on `run_command` overrides top-level `cwd`.
+    let checks = p.join(".research/lab/checks");
+    assert!(
+        agy_refusal(
+            c,
+            &agy_tool(
+                "run_command",
+                c,
+                &ws,
+                json!({"CommandLine": "rm 20261112T000000.000Z.jsonl", "Cwd": checks})
+            )
+        )
+        .is_some()
+    );
+
+    // Missing `cwd` falls back to `workspacePaths[0]`.
+    let no_cwd = json!({
+        "hookEventName": "PreToolUse",
+        "workspacePaths": [p],
+        "toolCall": {
+            "name": "run_command",
+            "args": { "CommandLine": "rm -rf .research" }
+        }
+    });
+    assert!(agy_refusal(c, &no_cwd).is_some());
+
+    // Untracked run blocks `git clean -fd`, allows `git clean -nd`.
+    write(
+        &p,
+        ".research/lab/checks/20261112T010000.000Z.jsonl",
+        "{}\n",
+    );
+    assert!(agy_refusal(c, &agy_run_command(&p, &ws, "git clean -fd")).is_some());
+    assert_eq!(
+        agy_refusal(c, &agy_run_command(&p, &ws, "git clean -nd")),
+        None
+    );
+
+    // Refused file write/edit tools across Antigravity CLI and IDE schemas.
+    for (tool, args) in [
+        ("write_file", json!({"Path": p.join(run)})),
+        ("edit_file", json!({"Path": p.join(run)})),
+        ("edit_file", json!({"path": run})),
+        (
+            "write_file",
+            json!({"Path": "~/proj/.research/lab/checks/new.jsonl"}),
+        ),
+        ("write_to_file", json!({"TargetFile": p.join(run)})),
+        ("replace_file_content", json!({"TargetFile": p.join(run)})),
+        (
+            "multi_replace_file_content",
+            json!({"TargetFile": p.join(run)}),
+        ),
+        ("sed_file", json!({"AbsolutePath": p.join(run)})),
+    ] {
+        let reason = agy_refusal(c, &agy_tool(tool, &p, &ws, args))
+            .unwrap_or_else(|| panic!("{tool} not refused"));
+        assert!(reason.contains(tool), "reason should name {tool}: {reason}");
+    }
+
+    // Relative path from `.research/lab` and `.research/lab/checks` is refused.
+    assert!(
+        agy_refusal(
+            c,
+            &agy_tool(
+                "edit_file",
+                &p.join(".research/lab"),
+                &ws,
+                json!({"Path": "checks/20261112T000000.000Z.jsonl"})
+            )
+        )
+        .is_some()
+    );
+    assert!(
+        agy_refusal(
+            c,
+            &agy_tool(
+                "write_file",
+                &checks,
+                &ws,
+                json!({"Path": "20261112T000000.000Z.jsonl"})
+            )
+        )
+        .is_some()
+    );
+
+    // Symlink pointing to `.research/lab/checks` is refused on file edit.
+    let link_checks = p.join("checks-link");
+    std::os::unix::fs::symlink(&checks, &link_checks).unwrap();
+    assert!(
+        agy_refusal(
+            c,
+            &agy_tool(
+                "edit_file",
+                &p,
+                &ws,
+                json!({"Path": link_checks.join("20261112T000000.000Z.jsonl")})
+            )
+        )
+        .is_some()
+    );
+
+    // Allowed `run_command` calls (including early-exit and empty command).
+    for command in [
+        format!("git add {run} && rm notes/a.md"),
+        format!("cat {run} | jq .rule 2>/dev/null"),
+        format!("git restore --staged {run}"),
+        "lab check --new-only".to_string(),
+        "rm -rf notes".to_string(),
+        "ls -la docs && grep -rn rmdir src | head -5".to_string(),
+        "cargo test 2>&1 | tail -20".to_string(),
+        String::new(),
+    ] {
+        assert_eq!(
+            agy_refusal(c, &agy_run_command(&p, &ws, &command)),
+            None,
+            "Antigravity run_command unexpectedly refused: {command}"
+        );
+    }
+
+    // Allowed file writes/edits outside `.research/lab/checks/` (including `..`
+    // escaping `.research/lab/checks` to a sibling file).
+    for (tool, dir_cwd, args) in [
+        (
+            "write_file",
+            p.as_path(),
+            json!({"Path": p.join("notes/a.md")}),
+        ),
+        ("edit_file", p.as_path(), json!({"Path": "notes/a.md"})),
+        (
+            "write_file",
+            checks.as_path(),
+            json!({"Path": "../other.txt"}),
+        ),
+        (
+            "write_to_file",
+            p.as_path(),
+            json!({"TargetFile": p.join("notes/b.md")}),
+        ),
+        ("read_file", p.as_path(), json!({"Path": p.join(run)})),
+        (
+            "view_file",
+            p.as_path(),
+            json!({"AbsolutePath": p.join(run)}),
+        ),
+    ] {
+        assert_eq!(
+            agy_refusal(c, &agy_tool(tool, dir_cwd, &ws, args)),
+            None,
+            "{tool} unexpectedly refused"
+        );
+    }
+
+    // Antigravity payload without `toolCall` still emits valid `{"decision":"allow"}`.
+    assert_eq!(
+        agy_refusal(c, &json!({"hookEventName": "PreToolUse", "cwd": p})),
+        None
+    );
+
+    // Invalid JSON and empty stdin fail open with exit 0.
+    for raw in ["", "{not-json", "null", "[]"] {
+        let mut cmd = Command::new("sh");
+        isolated(&mut cmd, c);
+        let mut child = cmd
+            .arg(HOOK)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(raw.as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert_eq!(out.status.code(), Some(0), "failed for input {raw:?}");
+        assert!(out.stdout.is_empty(), "expected empty stdout for {raw:?}");
+    }
+}
+
+#[test]
+fn antigravity_workspace_paths_and_artifact_scratch_exemption() {
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let c = dir.path();
+    let p = project(c);
+    let tmp = c.join("tmp");
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    // Scratch clone under $TMPDIR is allowed when outside workspacePaths.
+    let clone = tmp.join("clone");
+    clone_into(&p, &clone, c);
+    assert_eq!(
+        agy_refusal_env(
+            c,
+            &[("TMPDIR", Some(&tmp))],
+            &agy_run_command(&p, &[p.as_path()], &format!("rm -rf {}", clone.display())),
+        ),
+        None
+    );
+
+    // A workspace inside $TMPDIR (both with and without spaces, and alongside
+    // another workspacePath containing spaces) is protected by `workspacePaths`
+    // without $CLAUDE_PROJECT_DIR.
+    let other_ws = c.join("other ws");
+    std::fs::create_dir_all(&other_ws).unwrap();
+    let in_tmp_ws = tmp.join("my-workspace");
+    clone_into(&p, &in_tmp_ws, c);
+    let spaced_ws = tmp.join("spaced dir/my workspace");
+    clone_into(&p, &spaced_ws, c);
+    let link_to_ws = tmp.join("link-to-ws");
+    std::os::unix::fs::symlink(&spaced_ws, &link_to_ws).unwrap();
+    let workspaces = [other_ws.as_path(), in_tmp_ws.as_path(), spaced_ws.as_path()];
+
+    for (run_cwd, cmd) in [
+        (
+            in_tmp_ws.as_path(),
+            format!("rm -rf {}", in_tmp_ws.display()),
+        ),
+        (in_tmp_ws.as_path(), "rm -rf .research".to_string()),
+        (spaced_ws.as_path(), "rm -rf .research".to_string()),
+        (tmp.as_path(), format!("rm -rf {}", link_to_ws.display())),
+    ] {
+        assert!(
+            agy_refusal_env(
+                c,
+                &[("TMPDIR", Some(&tmp))],
+                &agy_run_command(run_cwd, &workspaces, &cmd),
+            )
+            .is_some(),
+            "workspace inside $TMPDIR should be refused: {cmd}"
+        );
+    }
+
+    // Deleting a project root that is an ancestor of a workspace subdir under
+    // $TMPDIR is also refused.
+    let sub_ws = in_tmp_ws.join("notes");
+    assert!(
+        agy_refusal_env(
+            c,
+            &[("TMPDIR", Some(&tmp))],
+            &agy_run_command(
+                &tmp,
+                &[sub_ws.as_path()],
+                &format!("rm -rf {}", in_tmp_ws.display()),
+            ),
+        )
+        .is_some()
+    );
+
+    // Scratch copy under `artifactDirectoryPath/scratch` is allowed even when
+    // located outside $TMPDIR and default `~/.gemini` paths (e.g. T3/Orca).
+    let artifact_dir = c.join("custom-host/brain/conv-42");
+    let art_scratch_copy = artifact_dir.join("scratch/copy");
+    clone_into(&p, &art_scratch_copy, c);
+    let art_other_copy = artifact_dir.join("other/copy");
+    clone_into(&p, &art_other_copy, c);
+    let art_scratch_link = artifact_dir.join("scratch/link-to-proj");
+    std::os::unix::fs::symlink(&p, &art_scratch_link).unwrap();
+
+    let with_art = |cmd: String| {
+        json!({
+            "hookEventName": "PreToolUse",
+            "cwd": p,
+            "workspacePaths": [p],
+            "artifactDirectoryPath": artifact_dir,
+            "toolCall": {
+                "name": "run_command",
+                "args": { "CommandLine": cmd }
+            }
+        })
+    };
+    let other_tmp = c.join("other-tmp");
+    std::fs::create_dir_all(&other_tmp).unwrap();
+
+    assert_eq!(
+        agy_refusal_env(
+            c,
+            &[("TMPDIR", Some(&other_tmp))],
+            &with_art(format!("rm -rf {}", art_scratch_copy.display())),
+        ),
+        None
+    );
+    assert!(
+        agy_refusal_env(
+            c,
+            &[("TMPDIR", Some(&other_tmp))],
+            &with_art(format!("rm -rf {}", art_other_copy.display())),
+        )
+        .is_some()
+    );
+    assert!(
+        agy_refusal_env(
+            c,
+            &[("TMPDIR", Some(&other_tmp))],
+            &with_art(format!("rm -rf {}", art_scratch_link.display())),
+        )
+        .is_some()
+    );
+}
+
+#[test]
+fn antigravity_rm_origin_matching_exemption_and_refusals() {
+    let dir = tempfile::tempdir().unwrap();
+    let c = dir.path();
+    let (_bare, p, other) = project_with_origin(c, "main");
+    let ws = [p.as_path()];
+
+    let matching = ".research/lab/checks/20261112T010000.000Z.jsonl";
+    let differing = ".research/lab/checks/20261112T020000.000Z.jsonl";
+    write(&other, matching, "{\"id\":1}\n");
+    write(&other, differing, "{\"id\":2,\"v\":\"origin\"}\n");
+    git(&other, c, &["add", "-A"]);
+    git(&other, c, &["commit", "-qm", "add runs"]);
+    git(&other, c, &["push", "-q", "origin", "main"]);
+    git(&p, c, &["fetch", "-q", "origin"]);
+    git(&p, c, &["remote", "set-head", "origin", "-a"]);
+
+    write(&p, matching, "{\"id\":1}\n");
+    write(&p, differing, "{\"id\":2,\"v\":\"local\"}\n");
+
+    assert_eq!(
+        agy_refusal(c, &agy_run_command(&p, &ws, &format!("rm {matching}"))),
+        None
+    );
+    assert!(agy_refusal(c, &agy_run_command(&p, &ws, &format!("rm {differing}"))).is_some());
+    for tool in ["write_file", "edit_file"] {
+        assert!(
+            agy_refusal(
+                c,
+                &agy_tool(tool, &p, &ws, json!({"Path": p.join(matching)}))
+            )
+            .is_some(),
+            "{tool} on matching untracked run should still be refused"
+        );
+    }
+}
