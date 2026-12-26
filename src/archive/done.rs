@@ -150,7 +150,8 @@ fn fix(rule: &str) -> Option<(Stage, &'static str)> {
         "sealed-edited" => (
             Sealed,
             "restore the sealed text and append a dated correction; or record the edit in \
-             [[lab.archive.accepted_edit]] (git seal) or with `lab archive seal --accept` (manifest)",
+             [[lab.archive.accepted_edit]] (git seal) or with \
+             `lab archive seal --accept <path> --note \"<why>\"` (manifest)",
         ),
         "sealed-missing" => (
             Sealed,
@@ -516,5 +517,14 @@ mod tests {
         for r in crate::rules::RULES {
             assert_eq!(fix(r.id).is_some(), !r.id.starts_with("check-"), "{}", r.id);
         }
+    }
+
+    #[test]
+    fn sealed_edited_fix_includes_accept_args() {
+        let (_, hint) = fix("sealed-edited").expect("sealed-edited has a fix");
+        assert!(
+            hint.contains("`lab archive seal --accept <path> --note \"<why>\"`"),
+            "{hint}"
+        );
     }
 }

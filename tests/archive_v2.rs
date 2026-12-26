@@ -1130,7 +1130,14 @@ fn done_fails_only_on_findings_outside_the_baseline() {
         text.contains(&format!("error sealed-edited {D001}")),
         "{text}"
     );
-    assert!(text.contains("  fix: restore the sealed text"), "{text}");
+    assert!(
+        text.contains(
+            "  fix: restore the sealed text and append a dated correction; or record the edit in \
+             [[lab.archive.accepted_edit]] (git seal) or with \
+             `lab archive seal --accept <path> --note \"<why>\"` (manifest)"
+        ),
+        "{text}"
+    );
     assert!(text.contains("Stopped at `sealed`"), "{text}");
 }
 
