@@ -5,12 +5,14 @@
 //! The text is data: nothing here runs or follows what it says.
 
 use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 
 use super::graph::{self, FileNode, db};
+use super::sources::Resolver;
 use super::{Context, index};
 use crate::archive::front;
 use crate::config::Project;
@@ -133,16 +135,44 @@ fn is_hash(name: &str) -> bool {
     name.len() == 32 && name.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+/// Resolves `rel` locally, or in the main checkout when a linked worktree
+/// lacks a git-ignored file. Returns the path on disk and, when read from the
+/// main checkout, the main checkout root.
+fn resolve_file(ctx: &Context, rel: &str) -> Result<(PathBuf, Option<PathBuf>), String> {
+    let here = ctx.project.root.join(rel);
+    if here.exists() {
+        return Ok((here, None));
+    }
+    let mut resolver = Resolver::new(&ctx.project.root)?;
+    resolver.prepare([rel])?;
+    match resolver.get(rel) {
+        Some(path) if path != here => Ok((path, resolver.main_checkout().map(Path::to_path_buf))),
+        Some(path) => Ok((path, None)),
+        None => Ok((here, None)),
+    }
+}
+
 /// Resolves `name` and reads its text from the file.
 pub fn open(ctx: &Context, conn: &Connection, name: &str, budget: usize) -> Result<Opened, String> {
+    open_file(ctx, conn, name, budget).map(|(unit, _)| unit)
+}
+
+fn open_file(
+    ctx: &Context,
+    conn: &Connection,
+    name: &str,
+    budget: usize,
+) -> Result<(Opened, Option<PathBuf>), String> {
     let name = name.trim();
     let budget = budget.max(1);
     let mut notice = None;
-    let (file, unit) = if is_hash(name) {
+    let (file, disk, from_main, unit, bytes) = if is_hash(name) {
         let found = unit_where(conn, "hash = ?1", [name.to_ascii_lowercase()]).map_err(db)?;
         let (file_id, unit) =
             found.ok_or_else(|| format!("no unit of the index has the content hash `{name}`"))?;
-        (file_by_id(conn, file_id)?, Some(unit))
+        let file = file_by_id(conn, file_id)?;
+        let (disk, from_main) = resolve_file(ctx, &file.path)?;
+        (file, disk, from_main, Some(unit), None)
     } else {
         let path = graph::path_of(name).trim_start_matches("./");
         let file = match graph::file_by_path(conn, path).map_err(db)? {
@@ -157,13 +187,21 @@ pub fn open(ctx: &Context, conn: &Connection, name: &str, budget: usize) -> Resu
                     )
                 })?,
         };
+        let (disk, from_main) = resolve_file(ctx, &file.path)?;
+        let mut bytes = None;
         let unit = match lines_of(name).filter(|_| path != name) {
             None => {
                 // The first section below the front matter, not the record's
                 // head unit, whose first lines are front-matter values. The
                 // read below reports a file it cannot read.
-                let body_line = std::fs::read(ctx.project.root.join(&file.path))
-                    .map_or(1, |b| front::split(&b).body_line as i64);
+                let body_line = match std::fs::read(&disk) {
+                    Ok(b) => {
+                        let line = front::split(&b).body_line as i64;
+                        bytes = Some(b);
+                        line
+                    }
+                    Err(_) => 1,
+                };
                 match unit_where(
                     conn,
                     "file_id = ?1 AND start_line >= ?2",
@@ -208,15 +246,17 @@ pub fn open(ctx: &Context, conn: &Connection, name: &str, budget: usize) -> Resu
                 }
             }
         };
-        (file, unit)
+        (file, disk, from_main, unit, bytes)
     };
     let unit = unit.unwrap_or(Unit {
         start: 1,
         end: usize::MAX,
         heading: String::new(),
     });
-    let text = std::fs::read(ctx.project.root.join(&file.path))
-        .map_err(|e| format!("{}: {e}", file.path))?;
+    let text = match bytes {
+        Some(b) => b,
+        None => std::fs::read(&disk).map_err(|e| format!("{}: {e}", file.path))?,
+    };
     let text = String::from_utf8_lossy(&text);
     let all: Vec<&str> = text.lines().collect();
     if unit.start > all.len() {
@@ -234,22 +274,25 @@ pub fn open(ctx: &Context, conn: &Connection, name: &str, budget: usize) -> Resu
         .map(|l| l.to_string())
         .collect();
     let related = graph::related(conn, &file.path, NEIGHBOURS_EACH)?;
-    Ok(Opened {
-        schema: "rf.open/1",
-        anchor: format!("{}#L{}-L{end}", file.path, unit.start),
-        path: file.path,
-        start: unit.start,
-        end,
-        more_lines: end - unit.start + 1 - shown,
-        heading: Some(unit.heading),
-        id: file.record_id,
-        title: file.title,
-        date: file.date,
-        status: file.status,
-        notice,
-        lines,
-        neighbours: related.brief(NEIGHBOURS_EACH),
-    })
+    Ok((
+        Opened {
+            schema: "rf.open/1",
+            anchor: format!("{}#L{}-L{end}", file.path, unit.start),
+            path: file.path,
+            start: unit.start,
+            end,
+            more_lines: end - unit.start + 1 - shown,
+            heading: Some(unit.heading),
+            id: file.record_id,
+            title: file.title,
+            date: file.date,
+            status: file.status,
+            notice,
+            lines,
+            neighbours: related.brief(NEIGHBOURS_EACH),
+        },
+        from_main,
+    ))
 }
 
 fn file_by_id(conn: &Connection, id: i64) -> Result<FileNode, String> {
@@ -318,10 +361,25 @@ fn relocate(
 pub fn run(project: &Project, name: &str, lines: usize, json: bool) -> Result<ExitCode, String> {
     let ctx = Context::new(project, project.lab.search.default_scopes.clone())?;
     let opened = index::open(&ctx, false)?;
+    for line in &opened.info {
+        eprintln!("lab: {line}");
+    }
     if let Some(why) = &opened.stale {
         eprintln!("lab: partial: the index is stale: {why}");
     }
-    let unit = open(&ctx, &opened.conn, name, lines)?;
+    let (unit, from_main) = open_file(&ctx, &opened.conn, name, lines)?;
+    if let Some(main) = from_main
+        && !opened
+            .info
+            .iter()
+            .any(|s| s.contains("from the main checkout"))
+    {
+        eprintln!(
+            "lab: this linked git worktree lacks {}, which git ignores; reading it from the main checkout {}",
+            unit.path,
+            main.display()
+        );
+    }
     super::trace::record_open(project, &unit.anchor);
     if json {
         println!(

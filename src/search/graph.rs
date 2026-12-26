@@ -12,7 +12,7 @@
 
 use std::collections::{BTreeSet, HashSet};
 use std::fmt::Write as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use regex::Regex;
@@ -21,6 +21,8 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use yaml_serde::Value;
 
+use super::refs::STRUCTURE_SUFFIX;
+use super::sources::Resolver;
 use super::{Context, index};
 use crate::archive::{front, markdown};
 use crate::config::Project;
@@ -325,18 +327,31 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// The registry that `[papers] registry` of the project's `research.toml` names.
-fn registry_path(project: &Project) -> Option<std::path::PathBuf> {
-    let text = std::fs::read_to_string(project.root.join(crate::config::CONFIG_FILE)).ok()?;
-    let config: toml::Value = toml::from_str(&text).ok()?;
-    let registry = config.get("papers")?.get("registry")?.as_str()?;
-    Some(project.root.join(registry))
+/// A paper text whose structure sidecar was found, locally or in the main checkout.
+struct PaperText {
+    key: String,
+    sidecar: PathBuf,
+    text: Option<PathBuf>,
+}
+
+/// A registry or citation key as a string (strings and numbers).
+fn json_key(value: &serde_json::Value) -> Option<String> {
+    match value {
+        serde_json::Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
+        serde_json::Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
 }
 
 /// Reads the sidecars when the stored fingerprint is not theirs. `None`
 /// means the stored paper edges are current. A sidecar whose text has
-/// another sha256 now is out of date and gives no edge.
-pub fn papers_changed(ctx: &Context, conn: &Connection) -> rusqlite::Result<Option<Papers>> {
+/// another sha256 now is out of date and gives no edge. Also returns an
+/// informational notice when paper files were read from the main checkout.
+pub fn papers_changed(
+    ctx: &Context,
+    conn: &Connection,
+    resolver: &mut Resolver,
+) -> Result<(Option<Papers>, Option<String>), index::Fault> {
     let stored: Option<String> = conn
         .query_row("SELECT value FROM meta WHERE key = 'papers'", [], |r| {
             r.get(0)
@@ -344,66 +359,112 @@ pub fn papers_changed(ctx: &Context, conn: &Connection) -> rusqlite::Result<Opti
         .optional()?;
     // The fingerprint needs only the files' sizes and times; the sidecars
     // are read, and the texts hashed, only when it changed.
-    let (fingerprint, texts) = paper_texts(ctx.project);
+    let (fingerprint, texts, info) = paper_texts(ctx, resolver)?;
     if stored.as_deref() == Some(&fingerprint) {
-        return Ok(None);
+        return Ok((None, info));
     }
-    Ok(Some(Papers {
-        edges: read_papers(ctx.project, &texts),
-        fingerprint,
-    }))
+    Ok((
+        Some(Papers {
+            edges: read_papers(&texts),
+            fingerprint,
+        }),
+        info,
+    ))
 }
 
 /// The fingerprint of the registry and of each text that has a structure
-/// sidecar, and those texts as (key, path).
-fn paper_texts(project: &Project) -> (String, Vec<(String, String)>) {
+/// sidecar, those texts with their resolved paths, and an info notice when a
+/// linked worktree reads git-ignored paper files from its main checkout.
+fn paper_texts(
+    ctx: &Context,
+    resolver: &mut Resolver,
+) -> Result<(String, Vec<PaperText>, Option<String>), String> {
     let mut seen = Sha256::new();
     let mut texts = Vec::new();
-    let registry = registry_path(project);
+    resolver.prepare([ctx.registry.as_str()])?;
+    let registry = resolver.get(&ctx.registry);
     let entries = registry
         .as_ref()
         .and_then(|p| std::fs::read_to_string(p).ok())
         .unwrap_or_default();
     if let Some(path) = &registry {
-        seen.update(format!("{:?}\n", stat(path)));
+        seen.update(format!("{path:?} {:?}\n", stat(path)));
     }
+    let mut candidates = Vec::new();
     for line in entries.lines() {
         let Ok(entry) = serde_json::from_str::<serde_json::Value>(line) else {
             continue;
         };
-        let Some(key) = entry["key"].as_str() else {
+        let Some(key) = json_key(&entry["key"]) else {
             continue;
         };
         for text in entry["texts"].as_array().into_iter().flatten() {
             let Some(rel) = text["path"].as_str() else {
                 continue;
             };
-            let sidecar = project.root.join(format!("{rel}.structure.json"));
-            let Some(sidecar_stat) = stat(&sidecar) else {
-                continue;
-            };
-            let text_stat = stat(&project.root.join(rel));
-            seen.update(format!("{rel} {sidecar_stat:?} {text_stat:?}\n"));
-            texts.push((key.to_string(), rel.to_string()));
+            let sidecar_rel = format!("{rel}{STRUCTURE_SUFFIX}");
+            candidates.push((key.clone(), rel.to_string(), sidecar_rel));
         }
     }
-    (hex(&seen.finalize()), texts)
+    resolver.prepare(
+        candidates
+            .iter()
+            .flat_map(|(_, rel, sidecar_rel)| [rel.as_str(), sidecar_rel.as_str()]),
+    )?;
+    let mut from_main = 0usize;
+    for (key, rel, sidecar_rel) in candidates {
+        let Some(sidecar) = resolver.get(&sidecar_rel) else {
+            continue;
+        };
+        let Some(sidecar_stat) = stat(&sidecar) else {
+            continue;
+        };
+        let text = resolver.get(&rel);
+        let text_stat = text.as_deref().and_then(stat);
+        if sidecar != ctx.project.root.join(&sidecar_rel)
+            || text
+                .as_deref()
+                .is_some_and(|p| p != ctx.project.root.join(&rel))
+        {
+            from_main += 1;
+        }
+        seen.update(format!(
+            "{rel} {sidecar:?} {sidecar_stat:?} {text:?} {text_stat:?}\n"
+        ));
+        texts.push(PaperText { key, sidecar, text });
+    }
+    let info = resolver
+        .main_checkout()
+        .filter(|_| from_main > 0)
+        .map(|main| {
+            format!(
+                "this linked git worktree lacks {from_main} of the {} paper text(s), \
+                 which git ignores; reading them from the main checkout {}",
+                texts.len(),
+                main.display()
+            )
+        });
+    Ok((hex(&seen.finalize()), texts, info))
 }
 
 /// Citing key, cited key and line, from the sidecars of `texts` whose text
 /// still has the sha256 they record.
-fn read_papers(project: &Project, texts: &[(String, String)]) -> BTreeSet<(String, String, i64)> {
+fn read_papers(texts: &[PaperText]) -> BTreeSet<(String, String, i64)> {
     let mut edges = BTreeSet::new();
-    for (key, rel) in texts {
-        let sidecar = project.root.join(format!("{rel}.structure.json"));
-        let Some(structure) = std::fs::read(&sidecar)
+    for paper in texts {
+        let Some(structure) = std::fs::read(&paper.sidecar)
             .ok()
             .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
         else {
             continue;
         };
-        let current = std::fs::read(project.root.join(rel))
-            .is_ok_and(|b| structure["text"]["sha256"].as_str() == Some(&hex(&Sha256::digest(b))));
+        let current = paper.text.as_deref().is_some_and(|path| {
+            std::fs::read(path).is_ok_and(|b| {
+                structure["text"]["sha256"]
+                    .as_str()
+                    .is_some_and(|s| s.eq_ignore_ascii_case(&hex(&Sha256::digest(b))))
+            })
+        });
         if structure["schema"] != "rf.paper-structure/1" || !current {
             continue;
         }
@@ -412,9 +473,9 @@ fn read_papers(project: &Project, texts: &[(String, String)]) -> BTreeSet<(Strin
             .into_iter()
             .flatten()
         {
-            if let Some(cited) = reference["key"].as_str().filter(|c| c != key) {
+            if let Some(cited) = json_key(&reference["key"]).filter(|c| c != &paper.key) {
                 let line = reference["first_line"].as_i64().unwrap_or(1);
-                edges.insert((key.clone(), cited.to_string(), line));
+                edges.insert((paper.key.clone(), cited, line));
             }
         }
     }
@@ -1171,6 +1232,9 @@ impl Related {
 pub fn run(project: &Project, name: &str, limit: usize, json: bool) -> Result<ExitCode, String> {
     let ctx = Context::new(project, project.lab.search.default_scopes.clone())?;
     let opened = index::open(&ctx, false)?;
+    for line in &opened.info {
+        eprintln!("lab: {line}");
+    }
     if let Some(why) = &opened.stale {
         eprintln!("lab: partial: the index is stale: {why}");
     }

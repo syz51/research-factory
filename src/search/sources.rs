@@ -44,7 +44,8 @@ pub struct Listing {
     /// Why the answer from this scope may be incomplete.
     pub notices: Vec<String>,
     /// What a reader should know that leaves the answer complete, such as
-    /// texts read from the main checkout. Only `lab search` prints it.
+    /// texts read from the main checkout. `lab search`, `lab related` and
+    /// `lab open` print it.
     pub info: Vec<String>,
     /// false: some sources could not be listed, so stored ones that are not
     /// listed stay in the index.
