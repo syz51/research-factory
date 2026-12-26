@@ -353,3 +353,196 @@ fn paper_citations_come_from_current_structure_sidecars() {
     write(d, "refs/texts/232.txt", "BM25 is a ranking function.\n");
     assert!(cites(d).is_empty());
 }
+
+fn git_cmd(dir: &Path, ceiling: &Path, args: &[&str]) {
+    let out = Command::new("git")
+        .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CEILING_DIRECTORIES", ceiling)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .output()
+        .expect("run git");
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn lab_isolated(dir: &Path, ceiling: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_lab"))
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CEILING_DIRECTORIES", ceiling)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .output()
+        .expect("run lab")
+}
+
+#[test]
+fn linked_worktree_reads_paper_citations_from_main_checkout_and_tracks_changes() {
+    use sha2::{Digest, Sha256};
+    let dir = tempfile::tempdir().unwrap();
+    let ceiling = dir.path();
+    let (main, linked) = (ceiling.join("main"), ceiling.join("linked"));
+    write(
+        &main,
+        "research.toml",
+        &format!("[papers]\nregistry = \"refs/registry.jsonl\"\n\n{CONFIG}"),
+    );
+    write(&main, "docs/notes.md", "# Notes\n\nSee ref:2.\n");
+    write(
+        &main,
+        "refs/registry.jsonl",
+        "{\"key\":\"1\",\"title\":\"Paper One\",\"texts\":[{\"path\":\"refs/texts/1.txt\"}]}\n\
+         {\"key\":\"2\",\"title\":\"Paper Two\",\"texts\":[{\"path\":\"refs/texts/2.txt\"}]}\n",
+    );
+    write(&main, ".gitignore", "refs/texts/\n.research/\n");
+    git_cmd(&main, ceiling, &["init", "-q", "-b", "main"]);
+    git_cmd(&main, ceiling, &["add", "."]);
+    git_cmd(&main, ceiling, &["commit", "-q", "-m", "fixture"]);
+    git_cmd(
+        &main,
+        ceiling,
+        &["worktree", "add", "-q", linked.to_str().unwrap()],
+    );
+
+    let sha_of = |s: &str| -> String {
+        Sha256::digest(s.as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    };
+    let write_sidecar = |dir: &Path, sha: &str, cited: &[&str]| {
+        let entries: Vec<String> = cited
+            .iter()
+            .enumerate()
+            .map(|(i, k)| format!("{{\"key\":\"{k}\",\"first_line\":{}}}", i + 1))
+            .collect();
+        write(
+            dir,
+            "refs/texts/1.txt.structure.json",
+            &format!(
+                "{{\"schema\":\"rf.paper-structure/1\",\"text\":{{\"sha256\":\"{sha}\"}},\
+                 \"references\":{{\"entries\":[{}]}}}}",
+                entries.join(",")
+            ),
+        );
+    };
+
+    let text1 = "Paper one cites paper two [2].\n";
+    write(&main, "refs/texts/1.txt", text1);
+    write_sidecar(&main, &sha_of(text1), &["2"]);
+    write(&main, "refs/texts/2.txt", "Paper two text.\n");
+    assert!(!linked.join("refs/texts").exists());
+
+    // In the linked worktree, `lab related ref:2` builds the cited-by edge
+    // from the main checkout's sidecar and prints the main-checkout notice once.
+    let notice = "reading them from the main checkout";
+    let o = lab_isolated(&linked, ceiling, &["related", "ref:2"]);
+    let out = String::from_utf8_lossy(&o.stdout);
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert_eq!(o.status.code(), Some(0), "{err}");
+    assert!(out.contains("cited by papers (1):\n  ref:1"), "{out}");
+    assert!(
+        err.contains("lab: this linked git worktree lacks ") && err.matches(notice).count() == 1,
+        "{err}"
+    );
+
+    // `--json` stays clean on stdout and repeats the notice once on a warm refresh.
+    let o = lab_isolated(&linked, ceiling, &["related", "ref:2", "--json"]);
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert_eq!(o.status.code(), Some(0), "{err}");
+    let report: Value = serde_json::from_slice(&o.stdout).expect("valid JSON");
+    let cited_by: Vec<&str> = report["relations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["name"] == "cited by papers")
+        .unwrap()["neighbours"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| n["node"].as_str().unwrap())
+        .collect();
+    assert_eq!(cited_by, ["ref:1"]);
+    assert_eq!(err.matches(notice).count(), 1, "{err}");
+
+    // The main checkout has the texts locally and prints no main-checkout notice.
+    let o = lab_isolated(&main, ceiling, &["related", "ref:2"]);
+    assert_eq!(o.status.code(), Some(0));
+    assert!(
+        String::from_utf8_lossy(&o.stdout).contains("cited by papers (1):\n  ref:1"),
+        "{}",
+        String::from_utf8_lossy(&o.stdout)
+    );
+    assert!(
+        !String::from_utf8_lossy(&o.stderr).contains("main checkout"),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+
+    // Fingerprint covers the sidecar in the main checkout: updating it adds ref:3.
+    write_sidecar(&main, &sha_of(text1), &["2", "3"]);
+    let o = lab_isolated(&linked, ceiling, &["related", "ref:3"]);
+    assert_eq!(o.status.code(), Some(0));
+    assert!(
+        String::from_utf8_lossy(&o.stdout).contains("cited by papers (1):\n  ref:1"),
+        "{}",
+        String::from_utf8_lossy(&o.stdout)
+    );
+
+    // Fingerprint covers the paper text in the main checkout: editing it without
+    // updating the sidecar makes the sidecar stale and drops the paper edge.
+    write(
+        &main,
+        "refs/texts/1.txt",
+        "Paper one edited so its sha256 no longer matches the sidecar.\n",
+    );
+    let o = lab_isolated(&linked, ceiling, &["related", "ref:3"]);
+    assert_eq!(o.status.code(), Some(0));
+    assert!(
+        !String::from_utf8_lossy(&o.stdout).contains("cited by papers"),
+        "{}",
+        String::from_utf8_lossy(&o.stdout)
+    );
+
+    // Restoring a matching text and sidecar brings the edge back.
+    let text1_v2 = "Paper one updated with matching sidecar [2].\n";
+    write(&main, "refs/texts/1.txt", text1_v2);
+    write_sidecar(&main, &sha_of(text1_v2), &["2"]);
+    let o = lab_isolated(&linked, ceiling, &["related", "ref:2"]);
+    assert_eq!(o.status.code(), Some(0));
+    assert!(
+        String::from_utf8_lossy(&o.stdout).contains("cited by papers (1):\n  ref:1"),
+        "{}",
+        String::from_utf8_lossy(&o.stdout)
+    );
+
+    // Even when `default_scopes` excludes `texts`, the graph itself reuses
+    // Resolver to read the main checkout's sidecars and prints its notice.
+    let cfg = std::fs::read_to_string(linked.join("research.toml")).unwrap();
+    write(
+        &linked,
+        "research.toml",
+        &format!("{cfg}\n[lab.search]\ndefault_scopes = [\"notes\"]\n"),
+    );
+    let o = lab_isolated(&linked, ceiling, &["related", "ref:2"]);
+    let out = String::from_utf8_lossy(&o.stdout);
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert_eq!(o.status.code(), Some(0), "{err}");
+    assert!(out.contains("cited by papers (1):\n  ref:1"), "{out}");
+    assert!(
+        err.contains("lab: this linked git worktree lacks ") && err.matches(notice).count() == 1,
+        "{err}"
+    );
+}
