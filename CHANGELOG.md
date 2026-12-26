@@ -2,6 +2,13 @@
 
 Notable changes to `research-factory` (`lab`), in reverse chronological order.
 
+## 0.28.1 — 2026-12-27
+
+- `lab evaluate`: match configured checks by `(tool, rule)` before falling back to session rules (`#84`), and fix Rust 1.101 Clippy compatibility (`#85`).
+- `lab search`: index Antigravity transcripts and T3 turn-items in the `sessions` scope (`#86`), read git-ignored paper texts from the main checkout in linked worktrees (`#92`), and return more than 100 passages with accurate counts (`#95`).
+- `lab check` and `lab archive`: validate lesson files before running checks (`#91`), allow untracked-to-untracked links in `lab check --new-only` (`#88`), let linking or `distinct_from` clear `similar-record` (`#87`), ignore inline and display LaTeX math when parsing markdown links (`#90`), and show a change's own findings first in `lab archive done` (`#93`).
+- `skill` and docs: allow `guard-check-runs.sh` to remove scratch copies under temp/scratch directories (`#89`), update README and skill for Antigravity, Orca, and T3 (`#94`), add reference-expansion and search-protocol guidance (`#96`, `#97`), remove archived internal investigation logs (`#83`), and update Cargo dependencies (`#78`).
+
 ## 0.28.0 — 2026-12-17
 
 - `lab evaluate` and `lab lesson add/set`: accept RFC 3339 timestamps in `adopted` (in addition to `YYYY-MM-DD`) so mid-day adoptions avoid same-day baseline contamination.
