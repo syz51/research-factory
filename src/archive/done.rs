@@ -73,7 +73,8 @@ fn fix(rule: &str) -> Option<(Stage, &'static str)> {
         "stale-kept-link" | "stale-allow" => (Links, "remove the entry from research.toml"),
         "untracked-link" => (
             Links,
-            "commit the target in the same commit as the link, or link a tracked file",
+            "commit the target in the same commit as the link, run `git add -N <path>` to mark \
+             a new file as part of the change, or link a tracked file",
         ),
         "ignored-link" => (
             Links,
@@ -526,5 +527,11 @@ mod tests {
             hint.contains("`lab archive seal --accept <path> --note \"<why>\"`"),
             "{hint}"
         );
+    }
+
+    #[test]
+    fn untracked_link_fix_mentions_git_add_intent_to_add() {
+        let (_, hint) = fix("untracked-link").expect("untracked-link has a fix");
+        assert!(hint.contains("`git add -N <path>`"), "{hint}");
     }
 }
