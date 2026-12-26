@@ -1135,6 +1135,208 @@ fn done_fails_only_on_findings_outside_the_baseline() {
 }
 
 #[test]
+fn done_lists_the_changes_own_findings_in_full_and_counts_the_rest() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let config = format!(
+        "{CONFIG}\n\
+         [[lab.checks]]\n\
+         name = \"archive\"\n\
+         run = [\"{LAB}\", \"archive\", \"check\", \"--format\", \"jsonl\"]\n\
+         [[lab.checks]]\n\
+         name = \"notes\"\n\
+         run = [\"sh\", \"check.sh\"]\n\
+         version = []\n"
+    );
+    archive(d, &config);
+    write(
+        d,
+        "check.sh",
+        "cat f.jsonl\ngrep -q '\"severity\":\"error\"' f.jsonl && exit 1\nexit 0\n",
+    );
+    // An old warning (missing summary on D003) and an old info finding on D001
+    // already exist on `main`, and neither is in the baseline.
+    let d3 = "docs/decisions/D003-old.md";
+    write(
+        d,
+        d3,
+        "---\nstatus: proposed\ndate: 2026-10-06\nkind: decision\ntask: T-3\n---\n# Old\n\nBody.\n",
+    );
+    write(
+        d,
+        "f.jsonl",
+        &format!(
+            r#"{{"schema":"rf.finding/1","tool":"claims","rule":"rounded","severity":"info","subject":"{D001}:8","message":"old info note"}}"#
+        ),
+    );
+    commit(d, "old findings outside baseline");
+
+    let done = |d: &Path| {
+        let out = lab(d, &["archive", "done"]);
+        (out.status.code(), stdout(&out) + &stderr(&out))
+    };
+
+    // With no file changed since `main`, every finding outside the baseline is
+    // counted per severity rather than listed in full (`task-link-skipped` from
+    // `archive` plus `old info note` from `notes` make 2 info).
+    let (code, text) = done(d);
+    assert_eq!(code, Some(0), "{text}");
+    assert!(!text.contains(d3), "{text}");
+    assert!(!text.contains("old info note"), "{text}");
+    assert!(
+        text.contains(
+            "Other findings outside the baseline: 1 warn, 2 info (list with `lab check --verbose`)."
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains("done: links resolve, task named and known, sources cited, sealed; the lines above are not errors."),
+        "{text}"
+    );
+
+    // On a branch, add one new finding in a touched file (D004 lacks summary).
+    // The new finding prints in full first; the old warn and info print as counts.
+    git(d, &["switch", "-qc", "feat"]);
+    let d4 = "docs/decisions/D004-new.md";
+    write(
+        d,
+        d4,
+        "---\nstatus: proposed\ndate: 2026-10-08\nkind: decision\ntask: T-4\n---\n# New\n\nBody.\n",
+    );
+    commit(d, "add D004 without summary");
+    let (code, text) = done(d);
+    assert_eq!(code, Some(0), "{text}");
+    let new_pos = text
+        .find(&format!("warn missing-summary {d4}"))
+        .expect(&text);
+    let other_pos = text
+        .find("Other findings outside the baseline: 1 warn, 2 info (list with `lab check --verbose`).")
+        .expect(&text);
+    assert!(
+        new_pos < other_pos,
+        "new finding must print before counts:\n{text}"
+    );
+    assert!(text.contains("  fix: add a `summary`"), "{text}");
+    assert!(!text.contains(d3), "{text}");
+    assert!(!text.contains("old info note"), "{text}");
+
+    // An error outside the change (on untouched D003, not in the baseline)
+    // still stops `lab archive done` at its stage and exits 1.
+    git(d, &["switch", "-q", "main"]);
+    append(d, d3, "\nSee [missing](../missing.md).\n");
+    commit(d, "old broken link on main");
+    git(d, &["switch", "-qc", "feat-err"]);
+    // Touch only D004 (with a valid summary, no error of its own).
+    write(
+        d,
+        d4,
+        &record(
+            "proposed",
+            "2026-10-08",
+            "kind: decision\ntask: T-4\n",
+            "New",
+        ),
+    );
+    commit(d, "clean D004 on branch");
+    let (code, text) = done(d);
+    assert_eq!(code, Some(1), "{text}");
+    assert!(!text.contains(&format!("error broken-link {d3}")), "{text}");
+    assert!(
+        text.contains(
+            "Other findings outside the baseline: 1 error, 1 warn, 2 info (list with `lab check --verbose`)."
+        ),
+        "{text}"
+    );
+    assert!(text.contains("Stopped at `links and metadata`"), "{text}");
+    assert!(!text.contains("done: links resolve"), "{text}");
+}
+
+#[test]
+fn done_without_a_change_base_prints_every_finding_and_says_why() {
+    let dir = tempfile::tempdir().unwrap();
+    let ceiling = dir.path();
+    let d = ceiling.join("nogit");
+    std::fs::create_dir_all(&d).unwrap();
+    let config = format!(
+        "[project]\nname = \"demo\"\n\n\
+         [lab.archive]\n\
+         model = 2\n\
+         seal = \"manifest\"\n\
+         write_indexes = false\n\
+         statuses = [\"proposed\", \"accepted\"]\n\
+         inactive_statuses = []\n\
+         summary_min_chars = 20\n\n\
+         [[lab.archive.index]]\n\
+         name = \"decisions\"\n\
+         title = \"Decisions\"\n\
+         include = [\"docs/decisions/D*.md\"]\n\
+         id_from = '^(D\\d+)-'\n\n\
+         [[lab.checks]]\n\
+         name = \"archive\"\n\
+         run = [\"{LAB}\", \"archive\", \"check\", \"--format\", \"jsonl\"]\n"
+    );
+    write(&d, "research.toml", &config);
+    let d1 = "docs/decisions/D001-first.md";
+    write(
+        &d,
+        d1,
+        "---\nstatus: proposed\ndate: 2026-10-01\n---\n# First\n\nBody.\n",
+    );
+    let out = Command::new(LAB)
+        .args(["archive", "done"])
+        .current_dir(&d)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CEILING_DIRECTORIES", ceiling)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .output()
+        .unwrap();
+    let text = stdout(&out) + &stderr(&out);
+    assert_eq!(out.status.code(), Some(0), "{text}");
+    assert!(
+        text.contains("No change check: the project is not in a git repository with a commit. Showing every finding outside the baseline."),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!("warn missing-summary {d1}")),
+        "{text}"
+    );
+    assert!(text.contains("  fix: add a `summary`"), "{text}");
+    assert!(
+        !text.contains("Other findings outside the baseline:"),
+        "{text}"
+    );
+
+    // Inside a git repository before its first commit (no base commit):
+    // same fallback with reason.
+    git(&d, &["init", "-q", "-b", "main"]);
+    let out = Command::new(LAB)
+        .args(["archive", "done"])
+        .current_dir(&d)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CEILING_DIRECTORIES", ceiling)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .output()
+        .unwrap();
+    let text = stdout(&out) + &stderr(&out);
+    assert_eq!(out.status.code(), Some(0), "{text}");
+    assert!(
+        text.contains("No change check:")
+            && text.contains("Showing every finding outside the baseline."),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!("warn missing-summary {d1}")),
+        "{text}"
+    );
+}
+
+#[test]
 fn brief_names_the_gate_and_an_old_lab() {
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path();
