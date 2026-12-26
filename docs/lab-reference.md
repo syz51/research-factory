@@ -41,7 +41,7 @@ Check names must be unique. A check's program with a directory part, such as `sc
 
 ### `lab check [--only NAME] [--new-only] [--verbose]`
 
-Runs the configured checks, stores the findings under `<state_dir>/lab/checks/` with the git commit and whether the work tree was dirty, stores the `rf.measure/1` records of checkers run with `--measure` and each checker's version, prints each check's counts with the findings new and resolved relative to its baseline, and lists the errors that fail the gate. Before running the checks, it validates every lesson file in `[lab] lessons_dir` with the same parser as `lab retro`, exiting `2` without storing a run if any lesson file is invalid.
+Runs the configured checks, stores the findings under `<state_dir>/lab/checks/` with the git commit and whether the work tree was dirty, stores the `rf.measure/1` records of checkers run with `--measure` and each checker's version, prints each check's counts with the findings new and resolved relative to its baseline, lists the errors that fail the gate, and prints a notice when the reference registry has attached texts left out of `lab search --in texts` as alternate extractions. Before running the checks, it validates every lesson file in `[lab] lessons_dir` with the same parser as `lab retro`, exiting `2` without storing a run if any lesson file is invalid.
 
 Exits `1` on:
 
@@ -153,7 +153,8 @@ Read-only check of the archive:
 - unsealed, edited, or missing sealed files;
 - with `[lab.archive.open_items]`, an `open-item` error for each list item under a heading such as "Limits" or "Open questions" in a record of a board task (front matter `task`) that names no board task and no `no action:` reason;
 - an `id-taken-on-default-branch` warning naming a record whose id a record added on the default branch since the merge base also has at another path (take a new id before the merge, or the merge gives a `duplicate-id` error);
-- `similar-record` warning on each new record file whose matches are neither linked nor listed in `distinct_from` (via `lab archive similar`).
+- `similar-record` warning on each new record file whose matches are neither linked nor listed in `distinct_from` (via `lab archive similar`);
+- `stale-derivative` warning for each structure file or paper card whose recorded text hash differs from its text, and `unindexed-text` note for each attached text left out of `lab search --in texts` as an alternate extraction.
 
 With `--format jsonl` it is a `[[lab.checks]]` checker.
 
@@ -196,7 +197,7 @@ Ranked full-text search over the project's notes and additional scopes (`refs`, 
 - **Scopes (`--in`):** Accepts one or more scopes or `all`; the default is `notes,refs,texts` (`[lab.search] default_scopes`).
   - `notes`: project Markdown records (no text listed in the reference registry, preferred or not, is also a `notes` file).
   - `refs`: reference registry entries and paper cards; a hit prints key, year, first author, title, depth, and the local text.
-  - `texts`: extracted paper texts by section; a hit prints its registry key and `path#Lstart-Lend`. A structure file or paper card made from another version of its text is ignored and reported.
+  - `texts`: extracted paper texts by section; a hit prints its registry key and `path#Lstart-Lend`. Texts of an entry are grouped into parts by their `part` field when set, else by their `origin` URL when set, else into one default group; each part indexes its preferred text (last structured `extraction`, else first plain one), and any existing attached text left out as an alternate extraction is named in a notice on stderr (and in `--json` `info`). A structure file or paper card made from another version of its text is ignored and reported.
   - `files`, `sessions`, `board`: project files, agent sessions (leaving out compaction summaries, delegation briefs, wake-ups, and messages of fewer than 3 words; `--rebuild` prints how many each rule left out), and cached board exports.
 - **Units and ranking:** A hit is one Markdown section, or a file's head (its front-matter values without their keys, and its lead text): the record's id, date, status, and title, then `path#Lstart-Lend` with the heading path and a snippet. Ranking follows the E1 benchmark: weighted BM25 fields (`title` and `heading` 4, `body` 1, `ids`, `aliases`, and metadata 0.5, `summary` 0.25) times the source class and status prior (a prior moves no other section's score). A section that lacks some words ranks by its score like the others and names the words it lacks; an exact record id ranks first; a part of a word finds the word; Chinese in either script finds traditional and simplified text, and a Chinese phrase is found across a line end of a text; a superseded record ranks below its successor and names it.
 - **Phrases and multi-phrasing fusion:** Put a phrase in double quotes inside one argument. Several arguments of which one holds a space are treated as several phrasings of one question, fused into one list by summing each phrasing's min-max scaled score. A phrasing keeps its first 32 terms and names the rest it left out.

@@ -978,6 +978,14 @@ fn check(
             }
         }
     }
+    match search::unindexed_texts(project) {
+        Ok(left_out) => {
+            if let Some(notice) = search::left_out_notice(&left_out) {
+                println!("note: {notice}");
+            }
+        }
+        Err(e) => eprintln!("lab: unindexed texts not checked: {e}"),
+    }
     Ok(if failing {
         ExitCode::from(1)
     } else {

@@ -627,6 +627,22 @@ fn problems(project: &Project, spec: &Spec) -> Result<Vec<rules::Problem>, Strin
             format!("stale derivative: {why}"),
         ));
     }
+    let unindexed = crate::search::unindexed_texts(project).unwrap_or_else(|e| {
+        eprintln!("lab: unindexed texts not checked: {e}");
+        Vec::new()
+    });
+    for t in unindexed {
+        problems.push(rules::Problem::new(
+            "unindexed-text",
+            Severity::Info,
+            &t.path,
+            format!(
+                "attached text of ref:{} is left out of `texts` search because {} is preferred \
+                 for the same part; set `part` in the registry to index it separately",
+                t.key, t.preferred
+            ),
+        ));
+    }
     Ok(problems)
 }
 

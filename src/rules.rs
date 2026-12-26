@@ -69,6 +69,7 @@ pub const RULES: &[Rule] = &[
     rule("task-link-skipped", Info),
     rule("task-without-record", Warn),
     rule("unindexed-file", Warn),
+    rule("unindexed-text", Info),
     rule("unknown-id", Error),
     rule("unknown-task", Error),
     rule("unsealed", Warn),

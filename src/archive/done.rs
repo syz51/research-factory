@@ -86,6 +86,11 @@ fn fix(rule: &str) -> Option<(Stage, &'static str)> {
             Stage::Sources,
             "rebuild the structure file or paper card from the current text with `papers`, or delete it",
         ),
+        "unindexed-text" => (
+            Stage::Sources,
+            "nothing if it is an alternate extraction of the indexed text; otherwise give each \
+             part a distinct `part` (or `origin`) in the registry",
+        ),
         "kept-link" => (
             Links,
             "nothing: a [[lab.archive.kept_link]] entry keeps this link on purpose",

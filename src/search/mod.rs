@@ -519,6 +519,10 @@ struct Report<'a> {
     stages: BTreeMap<&'static str, &'static str>,
     /// Why the answer may be incomplete: a stale index, a stage that is not built.
     partial: &'a [String],
+    /// Informational notices that leave the answer complete, such as texts read
+    /// from the main checkout or alternate extractions left out of `texts`.
+    #[serde(skip_serializing_if = "<[String]>::is_empty")]
+    info: &'a [String],
     unknown: &'a [Unknown],
     /// The thesaurus entries the query used.
     #[serde(skip_serializing_if = "<[Expansion]>::is_empty")]
@@ -633,6 +637,7 @@ fn print_error(
         scopes: scopes.iter().map(|s| s.as_str()).collect(),
         stages: stages(),
         partial: &[],
+        info: &[],
         unknown: &[],
         expansions: &[],
         hits: &[],
@@ -753,6 +758,7 @@ pub fn run(project: &Project, args: &Args) -> Result<ExitCode, String> {
             scopes: answer.searched.iter().map(|s| s.as_str()).collect(),
             stages: stages(),
             partial: &answer.partial,
+            info: &answer.info,
             unknown: &answer.unknown,
             expansions: &answer.expansions,
             hits: &answer.hits,
@@ -825,6 +831,16 @@ fn stages() -> BTreeMap<&'static str, &'static str> {
 /// why: `lab archive check` reports them as `stale-derivative`.
 pub fn stale_derivatives(project: &Project) -> Result<Vec<(String, String)>, String> {
     refs::stale(&Context::new(project, vec![Scope::Refs, Scope::Texts])?)
+}
+
+pub use refs::{LeftOutText, left_out_notice};
+
+/// Every attached text in the project's registry that exists on disk and is
+/// left out of `texts` because another text of the same part group was
+/// preferred: `lab archive check` reports them as `unindexed-text`, and
+/// `lab search` and `lab check` name them in a notice.
+pub fn unindexed_texts(project: &Project) -> Result<Vec<LeftOutText>, String> {
+    refs::unindexed_texts(project)
 }
 
 /// Answers the request and appends its line to the query trace, also when
