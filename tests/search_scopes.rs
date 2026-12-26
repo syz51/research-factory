@@ -187,6 +187,62 @@ fn a_duplicate_entry_resolves_to_its_target() {
 }
 
 #[test]
+fn refs_looks_up_catalogue_line_when_source_omits_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    write(d, "research.toml", CONFIG);
+    let md = "\
+# References
+
+## Reference 1
+
+[1] Ann Lee. **Alpha Retrieval**. quasarflux.
+
+## Reference 2
+
+[2] Bo Chen. **Beta Verification**. zephyrkite.
+";
+    write(d, "references.md", md);
+    let entries = [
+        serde_json::json!({
+            "schema": "rf.reference/1",
+            "key": "1",
+            "title": "Alpha Retrieval",
+            "authors": ["Ann Lee"],
+            "year": 2025,
+            "source": {"path": "references.md"},
+        }),
+        serde_json::json!({
+            "schema": "rf.reference/1",
+            "key": "2",
+            "title": "Beta Verification",
+            "authors": ["Bo Chen"],
+            "year": 2025,
+            "source": {"path": "references.md"},
+        }),
+    ];
+    let lines: Vec<String> = entries.iter().map(Value::to_string).collect();
+    write(d, "references.jsonl", &(lines.join("\n") + "\n"));
+
+    let report = json(d, &["--in", "refs", "zephyrkite"]);
+    assert_eq!(keys(&report), ["2"]);
+    assert_eq!(hits(&report)[0]["start"], 9);
+    assert_eq!(hits(&report)[0]["end"], 9);
+
+    // Adding a paragraph to Reference 1 shifts Reference 2 in references.md
+    // without touching references.jsonl; lab search refs tracks the new line.
+    let shifted = md.replace(
+        "quasarflux.",
+        "quasarflux.\n\nAdded line one.\nAdded line two.",
+    );
+    write(d, "references.md", &shifted);
+    let report2 = json(d, &["--in", "refs", "zephyrkite"]);
+    assert_eq!(keys(&report2), ["2"]);
+    assert_eq!(hits(&report2)[0]["start"], 12);
+    assert_eq!(hits(&report2)[0]["end"], 12);
+}
+
+#[test]
 fn texts_hit_with_line_range_and_key_and_leave_out_the_references() {
     let dir = fixture();
     let d = dir.path();
