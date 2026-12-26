@@ -7,8 +7,11 @@
 //! and reported (docs/state-machines.md 4.1).
 
 use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 
+use regex::Regex;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -43,8 +46,9 @@ pub struct Entry {
     doi: Option<String>,
     texts: Vec<TextRef>,
     duplicate_of: Option<String>,
-    /// The catalogue line: a path relative to the project root and a 1-based line.
-    source: Option<(String, usize)>,
+    /// The catalogue or note source: a path relative to the project root, and
+    /// an optional 1-based line when a legacy registry stores one.
+    source: Option<(String, Option<usize>)>,
     /// The JSON line, for the stamp.
     raw: String,
     /// Short names from the names of its text files; see `short_names`.
@@ -95,9 +99,14 @@ impl Entry {
                 })
                 .collect(),
             duplicate_of: str_at("/duplicate_of"),
-            source: str_at("/source/path")
-                .zip(v.pointer("/source/line").and_then(Value::as_u64))
-                .map(|(p, l)| (p, l as usize)),
+            source: str_at("/source/path").map(|p| {
+                let line = v
+                    .pointer("/source/line")
+                    .and_then(Value::as_u64)
+                    .and_then(|l| usize::try_from(l).ok())
+                    .filter(|&l| l > 0);
+                (p, line)
+            }),
             raw: line.to_string(),
             short: Vec::new(),
         })
@@ -285,11 +294,71 @@ impl Registry {
     }
 }
 
-/// The catalogue lines that the entries name, read once per file.
+static CATALOGUE_HEADING: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^##\s+Reference\s+(\d+)\s*$").expect("valid heading regex"));
+static CATALOGUE_ENTRY: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\[(\d+)\]\s+").expect("valid entry regex"));
+
+struct CatalogueSection<'a> {
+    key: String,
+    heading_line: usize,
+    heading_text: &'a str,
+    body: Vec<(usize, &'a str)>,
+}
+
+/// Maps each `## Reference <key>` section in a numbered catalogue to its
+/// 1-based entry line and trimmed text (matching `papers::catalogue::parse`:
+/// the `[N] …` line, else the first italic/bold fallback line, else the
+/// heading line). Only the first heading for a key is kept.
+fn catalogue_sections(lines: &[&str]) -> HashMap<String, (usize, String)> {
+    let mut sections: Vec<CatalogueSection<'_>> = Vec::new();
+    let mut in_section = false;
+    for (i, &line) in lines.iter().enumerate() {
+        let n = i + 1;
+        if let Some(c) = CATALOGUE_HEADING.captures(line) {
+            sections.push(CatalogueSection {
+                key: c[1].to_owned(),
+                heading_line: n,
+                heading_text: line,
+                body: Vec::new(),
+            });
+            in_section = true;
+        } else if line.starts_with("## ") || line.starts_with("# ") {
+            in_section = false;
+        } else if in_section && let Some(s) = sections.last_mut() {
+            s.body.push((n, line));
+        }
+    }
+    let mut out = HashMap::new();
+    for s in sections {
+        if out.contains_key(&s.key) {
+            continue;
+        }
+        let found = s
+            .body
+            .iter()
+            .find(|(_, l)| CATALOGUE_ENTRY.is_match(l))
+            .or_else(|| {
+                s.body.iter().find(|(_, l)| {
+                    let t = l.trim_start();
+                    !t.is_empty() && !t.starts_with("**") && t.contains('*')
+                })
+            })
+            .map(|&(n, l)| (n, l.trim().to_string()))
+            .unwrap_or_else(|| (s.heading_line, s.heading_text.trim().to_string()));
+        out.insert(s.key, found);
+    }
+    out
+}
+
+/// The catalogue line `(1-based line, trimmed text)` of each entry, parallel
+/// to `entries`, read once per file. Uses `source.line` when a legacy registry
+/// stores it; otherwise looks up `## Reference <key>` in `source.path` (or
+/// line 1 for a one-note-per-paper file without catalogue headings).
 fn catalogue(
     entries: &[&Entry],
     resolver: &mut Resolver,
-) -> Result<HashMap<(String, usize), String>, String> {
+) -> Result<Vec<Option<(usize, String)>>, String> {
     let mut paths: Vec<&str> = entries
         .iter()
         .filter_map(|e| e.source.as_ref().map(|s| s.0.as_str()))
@@ -297,7 +366,7 @@ fn catalogue(
     paths.sort_unstable();
     paths.dedup();
     resolver.prepare(paths.iter().copied())?;
-    let mut lines = HashMap::new();
+    let mut resolved = vec![None; entries.len()];
     for path in paths {
         let Some(file) = resolver.get(path) else {
             continue;
@@ -307,16 +376,30 @@ fn catalogue(
         };
         let text = String::from_utf8_lossy(&bytes);
         let all: Vec<&str> = text.lines().collect();
-        for e in entries {
-            if let Some((p, n)) = &e.source
-                && p == path
-                && let Some(line) = n.checked_sub(1).and_then(|i| all.get(i))
-            {
-                lines.insert((p.clone(), *n), line.trim().to_string());
+        let needs_lookup = entries
+            .iter()
+            .any(|e| matches!(&e.source, Some((p, None)) if p == path));
+        let sections = needs_lookup.then(|| catalogue_sections(&all));
+        for (idx, e) in entries.iter().enumerate() {
+            let Some((p, stored_line)) = &e.source else {
+                continue;
+            };
+            if p != path {
+                continue;
             }
+            resolved[idx] = match stored_line {
+                Some(n) => n
+                    .checked_sub(1)
+                    .and_then(|i| all.get(i))
+                    .map(|line| (*n, line.trim().to_string())),
+                None => sections
+                    .as_ref()
+                    .and_then(|s| s.get(&e.key).cloned())
+                    .or_else(|| all.first().map(|line| (1, line.trim().to_string()))),
+            };
         }
     }
-    Ok(lines)
+    Ok(resolved)
 }
 
 /// The text to index of an entry and its duplicates: the last one with a
@@ -338,8 +421,9 @@ fn preferred<'e>(
 pub struct RefDoc {
     root: Entry,
     dups: Vec<Entry>,
-    /// The catalogue line of each entry, the root's first.
-    lines: Vec<Option<String>>,
+    /// The resolved `(1-based line, catalogue line text)` of each entry, the
+    /// root's first.
+    lines: Vec<Option<(usize, String)>>,
     /// The text the entry's passages come from, when one is here.
     text: Option<String>,
 }
@@ -351,7 +435,7 @@ pub fn list_refs(ctx: &Context, resolver: &mut Resolver) -> Result<Listing, Stri
         return Ok(Listing::complete(cards).with_notices(notices));
     };
     let all: Vec<&Entry> = reg.entries.iter().collect();
-    let lines = catalogue(&all, resolver)?;
+    let resolved = catalogue(&all, resolver)?;
     resolver.prepare(
         reg.entries
             .iter()
@@ -359,21 +443,19 @@ pub fn list_refs(ctx: &Context, resolver: &mut Resolver) -> Result<Listing, Stri
     )?;
     let mut docs = Vec::new();
     for (root, dups) in reg.groups() {
-        let members: Vec<&Entry> = std::iter::once(root)
-            .chain(dups)
-            .map(|i| &reg.entries[i])
-            .collect();
+        let indices: Vec<usize> = std::iter::once(root).chain(dups).collect();
+        let members: Vec<&Entry> = indices.iter().map(|&i| &reg.entries[i]).collect();
         let text =
             preferred(members.iter().flat_map(|e| &e.texts), resolver).map(|(t, _)| t.path.clone());
-        let entry_lines: Vec<Option<String>> = members
-            .iter()
-            .map(|e| e.source.as_ref().and_then(|s| lines.get(s)).cloned())
-            .collect();
+        let entry_lines: Vec<Option<(usize, String)>> =
+            indices.iter().map(|&i| resolved[i].clone()).collect();
         let mut stamp = String::new();
-        for (e, line) in members.iter().zip(&entry_lines) {
+        for (e, loc) in members.iter().zip(&entry_lines) {
             stamp.push_str(&e.raw);
             stamp.push('\n');
-            stamp.push_str(line.as_deref().unwrap_or(""));
+            if let Some((n, line)) = loc {
+                let _ = write!(stamp, "{n}:{line}");
+            }
             stamp.push('\n');
         }
         stamp.push_str(text.as_deref().unwrap_or(""));
@@ -404,26 +486,32 @@ impl Listing {
 pub fn load_ref(r: &RefDoc) -> Loaded {
     let e = &r.root;
     let mut body = e.summary.clone().unwrap_or_default();
-    if let Some(Some(line)) = r.lines.first() {
+    if let Some(Some((_, line))) = r.lines.first() {
         body.push('\n');
         body.push_str(line);
     }
-    let line_no = |e: &Entry| e.source.as_ref().map_or(1, |s| s.1);
+    let line_no = |e: &Entry, loc: Option<&(usize, String)>| {
+        loc.map(|(n, _)| *n)
+            .or_else(|| e.source.as_ref().and_then(|s| s.1))
+            .unwrap_or(1)
+    };
+    let root_line = line_no(e, r.lines.first().and_then(Option::as_ref));
     let mut units = vec![Unit {
-        start: line_no(e),
-        end: line_no(e),
+        start: root_line,
+        end: root_line,
         heading: String::new(),
         body: body.trim().to_string(),
     }];
-    for (d, line) in r.dups.iter().zip(r.lines.iter().skip(1)) {
+    for (d, loc) in r.dups.iter().zip(r.lines.iter().skip(1)) {
+        let dup_line = line_no(d, loc.as_ref());
         units.push(Unit {
-            start: line_no(d),
-            end: line_no(d),
+            start: dup_line,
+            end: dup_line,
             heading: format!("duplicate ref:{}", d.key),
             body: [
                 d.title.clone(),
                 d.authors.join(", "),
-                line.clone().unwrap_or_default(),
+                loc.as_ref().map(|(_, l)| l.clone()).unwrap_or_default(),
             ]
             .join("\n")
             .trim()
@@ -1100,8 +1188,41 @@ mod tests {
         assert!(e.authors.is_empty());
         assert_eq!(e.aliases(), ["ref:7", "2401.1"]);
         assert_eq!(e.texts[0].extraction.as_deref(), Some("docling"));
-        assert_eq!(e.source, Some(("refs.md".into(), 3)));
+        assert_eq!(e.source, Some(("refs.md".into(), Some(3))));
+        let lineless =
+            Entry::parse(r#"{"key":"8","title":"U","source":{"path":"refs.md"}}"#).unwrap();
+        assert_eq!(lineless.source, Some(("refs.md".into(), None)));
         assert!(Entry::parse(r#"{"title":"no key"}"#).is_none());
+    }
+
+    #[test]
+    fn finds_catalogue_entry_lines_from_reference_headings() {
+        let md = "\
+# References
+
+## Reference 1
+
+[1] Ann Lee. **First Paper**. Venue A, 2025.
+
+## Reference 2
+
+Bo Chen. *Unnumbered Fallback*. Venue B, 2025.
+
+## Reference 3
+
+**Dated note only**
+";
+        let lines: Vec<&str> = md.lines().collect();
+        let found = catalogue_sections(&lines);
+        assert_eq!(
+            found.get("1"),
+            Some(&(5, "[1] Ann Lee. **First Paper**. Venue A, 2025.".into()))
+        );
+        assert_eq!(
+            found.get("2"),
+            Some(&(9, "Bo Chen. *Unnumbered Fallback*. Venue B, 2025.".into()))
+        );
+        assert_eq!(found.get("3"), Some(&(11, "## Reference 3".into())));
     }
 
     #[test]
