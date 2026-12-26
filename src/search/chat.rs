@@ -7,8 +7,10 @@
 //! (docs/state-machines.md 3.6 and 7.2).
 
 use std::collections::{BTreeMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
+use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
 
 use super::sources::{Doc, Listing, Loaded, Resolver, Row, What, file_stamp, sha256};
@@ -18,6 +20,15 @@ use super::{Class, Context, Scope, board};
 /// A message longer than this many characters is cut.
 const MESSAGE_CHARS: usize = 8000;
 
+/// How a session's user messages are stored on disk.
+enum SessionSource {
+    /// A JSONL transcript file (`transcript.status == "present"`).
+    Transcript,
+    /// T3's `orchestration_v2_projection_turn_items` table in `statev2.sqlite`
+    /// (`transcript.status == "turn-items"`), keyed by `t3_thread_id`.
+    TurnItems { thread_id: String },
+}
+
 /// A session of the `sessions` scope.
 pub struct SessionDoc {
     title: Option<String>,
@@ -25,6 +36,14 @@ pub struct SessionDoc {
     /// The transcript path as the session list gives it.
     listed: String,
     file: PathBuf,
+    source: SessionSource,
+}
+
+/// The sibling `transcript_full.jsonl` beside a compact Antigravity
+/// `transcript.jsonl`, when `path` is one.
+fn full_transcript_path(path: &Path) -> Option<PathBuf> {
+    (path.file_name().and_then(|n| n.to_str()) == Some("transcript.jsonl"))
+        .then(|| path.with_file_name("transcript_full.jsonl"))
 }
 
 pub fn list_sessions(ctx: &Context, resolver: &mut Resolver) -> Result<Listing, String> {
@@ -50,11 +69,19 @@ pub fn list_sessions(ctx: &Context, resolver: &mut Resolver) -> Result<Listing, 
         };
         let s = |p: &str| v.pointer(p).and_then(Value::as_str).map(String::from);
         // Subagent sessions hold the agent's prompts, not the student's words.
-        if s("/role").as_deref() == Some("subagent")
-            || s("/transcript/status").as_deref() != Some("present")
-        {
+        if s("/role").as_deref() == Some("subagent") {
             continue;
         }
+        let kind = match s("/transcript/status").as_deref() {
+            Some("present") => SessionSource::Transcript,
+            Some("turn-items") => {
+                let Some(thread_id) = s("/t3_thread_id").filter(|t| !t.is_empty()) else {
+                    continue;
+                };
+                SessionSource::TurnItems { thread_id }
+            }
+            _ => continue,
+        };
         let (Some(source), Some(id), Some(listed)) =
             (s("/source"), s("/id"), s("/transcript/path"))
         else {
@@ -62,9 +89,27 @@ pub fn list_sessions(ctx: &Context, resolver: &mut Resolver) -> Result<Listing, 
         };
         let key = format!("session:{source}:{id}");
         let file = crate::config::expand_home(&listed);
-        let Some(stamp) = file_stamp(&file) else {
+        let Some(mut stamp) = file_stamp(&file) else {
             continue;
         };
+        match &kind {
+            SessionSource::Transcript => {
+                if let Some(full) = full_transcript_path(&file)
+                    && let Some(full_stamp) = file_stamp(&full)
+                {
+                    stamp.push_str(":full=");
+                    stamp.push_str(&full_stamp);
+                }
+            }
+            SessionSource::TurnItems { .. } => {
+                let mut wal = file.as_os_str().to_os_string();
+                wal.push("-wal");
+                if let Some(wal_stamp) = file_stamp(Path::new(&wal)) {
+                    stamp.push_str(":wal=");
+                    stamp.push_str(&wal_stamp);
+                }
+            }
+        }
         if !seen.insert(key.clone()) {
             continue;
         }
@@ -77,16 +122,268 @@ pub fn list_sessions(ctx: &Context, resolver: &mut Resolver) -> Result<Listing, 
                 start: s("/start"),
                 listed,
                 file,
+                source: kind,
             })),
         });
     }
     Ok(Listing::complete(docs))
 }
 
+/// Drops injected openings and cuts an overlong message to `MESSAGE_CHARS`.
+fn finish_user_text(raw: &str) -> Option<String> {
+    let text = raw.trim();
+    let injected = [
+        "<",
+        "# AGENTS.md",
+        "[Request interrupted",
+        "Caveat:",
+        "[User attached one or more files without additional text.",
+    ];
+    if text.is_empty() || injected.iter().any(|p| text.starts_with(p)) {
+        return None;
+    }
+    Some(match text.char_indices().nth(MESSAGE_CHARS) {
+        Some((cut, _)) => text[..cut].to_string(),
+        None => text.to_string(),
+    })
+}
+
+/// Removes every `<tag ...>...</tag>` span where `open_prefix` is `<tag` and
+/// `close_tag` is `</tag>`.
+fn strip_tag_blocks(text: &str, open_prefix: &str, close_tag: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(pos) = rest.find(open_prefix) {
+        let after_prefix = &rest[pos + open_prefix.len()..];
+        let valid_open = after_prefix
+            .as_bytes()
+            .first()
+            .is_some_and(|b| matches!(b, b'>' | b' ' | b'\t' | b'\r' | b'\n'));
+        if !valid_open {
+            out.push_str(&rest[..pos + open_prefix.len()]);
+            rest = after_prefix;
+            continue;
+        }
+        let Some(end_rel) = after_prefix.find(close_tag) else {
+            out.push_str(rest);
+            return out;
+        };
+        out.push_str(&rest[..pos]);
+        rest = &after_prefix[end_rel + close_tag.len()..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Removes inline `[assistant-quote-N]` citation placeholders that T3 inserts
+/// beside an `<assistant_citations>` block.
+fn strip_assistant_quote_markers(text: &str) -> String {
+    const PREFIX: &str = "[assistant-quote-";
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(pos) = rest.find(PREFIX) {
+        let after = &rest[pos + PREFIX.len()..];
+        let digits = after.bytes().take_while(u8::is_ascii_digit).count();
+        if digits > 0 && after.as_bytes().get(digits) == Some(&b']') {
+            out.push_str(&rest[..pos]);
+            rest = &after[digits + 1..];
+        } else {
+            out.push_str(&rest[..pos + PREFIX.len()]);
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Strips T3 `<assistant_citations>...</assistant_citations>` blocks while
+/// preserving any user-authored `citation.comment` strings inside them.
+fn strip_assistant_citations(text: &str) -> String {
+    const OPEN: &str = "<assistant_citations>";
+    const CLOSE: &str = "</assistant_citations>";
+    if !text.contains(OPEN) {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut comments: Vec<String> = Vec::new();
+    let mut rest = text;
+    while let Some(start) = rest.find(OPEN) {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + OPEN.len()..];
+        let Some(end) = after.find(CLOSE) else {
+            rest = "";
+            break;
+        };
+        let inner = &after[..end];
+        if let Some(arr_start) = inner.find('[')
+            && let Some(arr_end) = inner.rfind(']')
+            && arr_start < arr_end
+            && let Ok(Value::Array(items)) =
+                serde_json::from_str::<Value>(&inner[arr_start..=arr_end])
+        {
+            for item in items {
+                if let Some(comment) = item
+                    .pointer("/citation/comment")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|c| !c.is_empty())
+                {
+                    comments.push(comment.to_string());
+                }
+            }
+        }
+        rest = &after[end + CLOSE.len()..];
+    }
+    out.push_str(rest);
+    let mut cleaned = strip_assistant_quote_markers(&out).trim().to_string();
+    for comment in comments {
+        if !cleaned.is_empty() {
+            cleaned.push('\n');
+        }
+        cleaned.push_str(&comment);
+    }
+    cleaned
+}
+
+/// Removes synthetic `[Attached <kind> "..." is saved at: ...]` lines added by T3.
+fn strip_attached_lines(text: &str) -> String {
+    text.lines()
+        .filter(|line| {
+            let t = line.trim();
+            !(t.starts_with("[Attached ") && t.contains("\" is saved at: ") && t.ends_with(']'))
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Extracts only user-authored text from an Antigravity `USER_INPUT` content
+/// string (plain, Orca, standalone CLI, or T3-wrapped) or a T3 `user_message`
+/// turn item. Drops Antigravity `<USER_REQUEST>`/`<ADDITIONAL_METADATA>`
+/// envelopes, T3 `<t3_code_instructions>`/`<t3_code_orchestration_instructions>`,
+/// `<runtime_info>`, side-chat framing, `<t3_context>`, `<assistant_citations>`,
+/// and attached-image path lines.
+fn clean_antigravity_text(raw: &str) -> Option<String> {
+    let mut s = raw.trim();
+
+    // 1. Unwrap outer Antigravity `<USER_REQUEST>...</USER_REQUEST>` envelope
+    //    (discarding trailing `<ADDITIONAL_METADATA>`, `<USER_SETTINGS_CHANGE>`, etc.).
+    if let Some(rest) = s.strip_prefix("<USER_REQUEST>") {
+        if let Some(end) = rest.rfind("</USER_REQUEST>") {
+            s = rest[..end].trim();
+        } else {
+            let trimmed = rest.trim();
+            // Truncated before `</USER_REQUEST>` with T3 boilerplate at the start:
+            // never leak T3 instructions into the index.
+            if trimmed.starts_with("<t3_code") {
+                return None;
+            }
+            s = trimmed;
+        }
+    }
+
+    // 2. Unwrap T3 instruction envelopes (`<t3_code_instructions>` or
+    //    `<t3_code_orchestration_instructions>` followed by `<user_request>...</user_request>`).
+    for (open, close) in [
+        ("<t3_code_instructions>", "</t3_code_instructions>"),
+        (
+            "<t3_code_orchestration_instructions>",
+            "</t3_code_orchestration_instructions>",
+        ),
+    ] {
+        if let Some(rest) = s.strip_prefix(open) {
+            let close_pos = rest.find(close)?;
+            let after_close = rest[close_pos + close.len()..].trim_start();
+            let req_rest = after_close.strip_prefix("<user_request>")?;
+            let req_end = req_rest.rfind("</user_request>")?;
+            s = req_rest[..req_end].trim();
+            break;
+        }
+    }
+    if let Some(req_rest) = s.strip_prefix("<user_request>") {
+        let req_end = req_rest.rfind("</user_request>")?;
+        s = req_rest[..req_end].trim();
+    }
+
+    // Strip trailing T3 runtime block on plain follow-ups.
+    const T3_RUNTIME_START: &str = "<runtime_info>In case you're asked: you are running in T3 Code";
+    if let Some(idx) = s.rfind(T3_RUNTIME_START) {
+        s = s[..idx].trim_end();
+    }
+
+    // 3. Unwrap T3 side-chat framing (`You are in a side chat beside the main thread...`).
+    if s.starts_with("You are in a side chat beside the main thread.") {
+        let marker = s
+            .find("\nUser message:\n")
+            .map(|i| i + "\nUser message:\n".len())
+            .or_else(|| {
+                s.find("\r\nUser message:\r\n")
+                    .map(|i| i + "\r\nUser message:\r\n".len())
+            })?;
+        s = s[marker..].trim();
+    }
+
+    // 4. Strip T3 inline context, attached-file/image lines, and assistant citation boilerplate.
+    let stripped = strip_tag_blocks(s, "<t3_context", "</t3_context>");
+    let stripped = strip_attached_lines(&stripped);
+    let stripped = strip_assistant_citations(&stripped);
+    finish_user_text(&stripped)
+}
+
+fn truncates_content(v: &Value) -> bool {
+    v.get("truncated_fields")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| arr.iter().any(|item| item.as_str() == Some("content")))
+}
+
+/// Resolves the full `content` string of a truncated Antigravity `USER_INPUT`
+/// record from sibling `transcript_full.jsonl` lines. Checks `line_index` first
+/// (matching `step_index` when both carry one), then scans by `step_index`.
+fn full_content_from_lines(v: &Value, line_index: usize, full_lines: &[String]) -> Option<String> {
+    let target_step = v.get("step_index");
+    let matches_record = |cand: &Value| -> bool {
+        if cand.get("type").and_then(Value::as_str) != Some("USER_INPUT") {
+            return false;
+        }
+        match (target_step, cand.get("step_index")) {
+            (Some(a), Some(b)) => a == b,
+            _ => true,
+        }
+    };
+    if let Some(line) = full_lines.get(line_index)
+        && let Ok(cand) = serde_json::from_str::<Value>(line)
+        && matches_record(&cand)
+        && let Some(content) = cand.get("content").and_then(Value::as_str)
+    {
+        return Some(content.to_string());
+    }
+    let step = target_step?;
+    for line in full_lines {
+        if !line.contains("\"USER_INPUT\"") {
+            continue;
+        }
+        let Ok(cand) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        if cand.get("type").and_then(Value::as_str) == Some("USER_INPUT")
+            && cand.get("step_index") == Some(step)
+            && let Some(content) = cand.get("content").and_then(Value::as_str)
+        {
+            return Some(content.to_string());
+        }
+    }
+    None
+}
+
 /// The text a person typed in one transcript record, if it holds any:
-/// Claude Code `user` records that are not meta or sidechain, and Codex
-/// `response_item` user messages. Tool results and injected context are not.
+/// Claude Code `user` records that are not meta or sidechain, Codex
+/// `response_item` user messages, and Antigravity `USER_INPUT`
+/// (`USER_EXPLICIT`) records. Tool results and injected context are not.
+#[cfg(test)]
 fn user_text(v: &Value) -> Option<String> {
+    user_text_with_full(v, None)
+}
+
+fn user_text_with_full(v: &Value, full_override: Option<&str>) -> Option<String> {
     let blocks = |content: &Value, kind: &str| -> Option<String> {
         match content {
             Value::String(s) => Some(s.clone()),
@@ -102,27 +399,22 @@ fn user_text(v: &Value) -> Option<String> {
         }
     };
     let flag = |k: &str| v.get(k).and_then(Value::as_bool) == Some(true);
-    let text = match v.get("type").and_then(Value::as_str) {
+    match v.get("type").and_then(Value::as_str) {
         Some("user") if !flag("isMeta") && !flag("isSidechain") => {
-            blocks(v.pointer("/message/content")?, "text")?
+            finish_user_text(&blocks(v.pointer("/message/content")?, "text")?)
         }
         Some("response_item")
             if v.pointer("/payload/type").and_then(Value::as_str) == Some("message")
                 && v.pointer("/payload/role").and_then(Value::as_str) == Some("user") =>
         {
-            blocks(v.pointer("/payload/content")?, "input_text")?
+            finish_user_text(&blocks(v.pointer("/payload/content")?, "input_text")?)
         }
-        _ => return None,
-    };
-    let text = text.trim();
-    let injected = ["<", "# AGENTS.md", "[Request interrupted", "Caveat:"];
-    if text.is_empty() || injected.iter().any(|p| text.starts_with(p)) {
-        return None;
+        Some("USER_INPUT") if v.get("source").and_then(Value::as_str) == Some("USER_EXPLICIT") => {
+            let content = full_override.or_else(|| v.get("content").and_then(Value::as_str))?;
+            clean_antigravity_text(content)
+        }
+        _ => None,
     }
-    Some(match text.char_indices().nth(MESSAGE_CHARS) {
-        Some((cut, _)) => text[..cut].to_string(),
-        None => text.to_string(),
-    })
 }
 
 /// Openings of user-role messages that an agent or a tool wrote, by rule.
@@ -138,11 +430,21 @@ const LEFT_OUT: &[(&str, &[&str])] = &[
             "Goal: do board task",
             "You own board task",
             "Work board task",
+            "# Worker\n",
+            "# Worker\r\n",
+            "[T3 Code: scheduled task ",
+            "[T3 Code: the agent in T3 thread ",
+            "[T3 Code: this message came through T3 Code's tools",
         ],
     ),
     (
         "wake-up",
-        &["the user answered ask", "Continue where you left off"],
+        &[
+            "the user answered ask",
+            "Continue where you left off",
+            "Delegated task turn ended.",
+            "Delegated tasks turns ended.",
+        ],
     ),
 ];
 /// A message of fewer words is too short to find.
@@ -154,18 +456,15 @@ fn left_out(text: &str) -> Option<&'static str> {
         .iter()
         .find(|(_, openings)| openings.iter().any(|o| text.starts_with(o)))
         .map(|(rule, _)| *rule)
+        .or_else(|| {
+            (text.starts_with("Pull request #")
+                && text.ends_with(", so T3 Code stopped watching it."))
+            .then_some("wake-up")
+        })
         .or_else(|| (super::han::word_count(text) < MIN_WORDS).then_some("short"))
 }
 
-/// One unit per message the student typed, at its transcript line. The
-/// messages left out are counted by rule in the row's `info.left_out`.
-pub fn load_session(s: &SessionDoc) -> Result<Option<Loaded>, String> {
-    let bytes = match std::fs::read(&s.file) {
-        Ok(b) => b,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(format!("{}: {e}", s.file.display())),
-    };
-    let text = String::from_utf8_lossy(&bytes);
+fn session_heading(s: &SessionDoc) -> (Option<String>, String) {
     let date = s
         .start
         .as_deref()
@@ -175,39 +474,32 @@ pub fn load_session(s: &SessionDoc) -> Result<Option<Loaded>, String> {
         .flatten()
         .collect::<Vec<_>>()
         .join(" · ");
-    let mut dropped: BTreeMap<&str, usize> = BTreeMap::new();
-    let units: Vec<Unit> = text
-        .lines()
-        .enumerate()
-        .filter_map(|(i, line)| {
-            let body = user_text(&serde_json::from_str(line).ok()?)?;
-            if let Some(rule) = left_out(&body) {
-                *dropped.entry(rule).or_default() += 1;
-                return None;
-            }
-            Some(Unit {
-                start: i + 1,
-                end: i + 1,
-                heading: heading.clone(),
-                body,
-            })
-        })
-        .collect();
+    (date, heading)
+}
+
+fn finish_loaded_session(
+    s: &SessionDoc,
+    date: Option<String>,
+    heading: String,
+    anchor: String,
+    units: Vec<Unit>,
+    dropped: BTreeMap<&str, usize>,
+) -> Loaded {
     let hash = sha256(
         units
             .iter()
             .map(|u| format!("{}\n{}\n", u.start, u.body))
-            .chain([heading.clone()])
+            .chain([heading])
             .collect::<String>()
             .as_bytes(),
     );
-    Ok(Some(Loaded {
+    Loaded {
         row: Row {
             class: Some(Class::Chat),
             title: s.title.clone(),
             date,
             kind: Some("session".into()),
-            anchor: Some(s.listed.clone()),
+            anchor: Some(anchor),
             info: (!dropped.is_empty()).then(|| json!({ "left_out": dropped })),
             ..Row::default()
         },
@@ -215,7 +507,189 @@ pub fn load_session(s: &SessionDoc) -> Result<Option<Loaded>, String> {
         hash,
         stale: Vec::new(),
         note: None,
-    }))
+    }
+}
+
+/// Opens a SQLite database strictly read-only, falling back to `immutable=1`
+/// only when `mode=ro` fails and no `-wal` file exists beside it.
+fn open_sqlite_ro(path: &Path) -> Result<Option<Connection>, String> {
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let try_open = |conn: rusqlite::Result<Connection>| -> rusqlite::Result<Connection> {
+        let c = conn?;
+        c.busy_timeout(Duration::from_millis(2_000))?;
+        c.query_row("SELECT 1 FROM sqlite_master LIMIT 1", [], |_| Ok(()))?;
+        Ok(c)
+    };
+    let ro = try_open(Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY,
+    ));
+    match ro {
+        Ok(c) => Ok(Some(c)),
+        Err(e) => {
+            let mut wal = path.as_os_str().to_os_string();
+            wal.push("-wal");
+            if Path::new(&wal).exists() {
+                return Err(format!("{}: {e}", path.display()));
+            }
+            let encoded = path
+                .to_string_lossy()
+                .replace('%', "%25")
+                .replace('?', "%3F")
+                .replace('#', "%23");
+            let uri = format!("file:{encoded}?immutable=1");
+            let c = try_open(Connection::open_with_flags(
+                uri,
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
+            ))
+            .map_err(|e2| format!("{}: {e2}", path.display()))?;
+            Ok(Some(c))
+        }
+    }
+}
+
+/// Loads user messages for a rotated Antigravity session from T3's
+/// `orchestration_v2_projection_turn_items` table (`type = 'user_message'`).
+fn load_turn_items(s: &SessionDoc, thread_id: &str) -> Result<Option<Loaded>, String> {
+    let Some(conn) = open_sqlite_ro(&s.file)? else {
+        return Ok(None);
+    };
+    let has_table: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'orchestration_v2_projection_turn_items')",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|e| format!("{}: {e}", s.file.display()))?;
+    if !has_table {
+        return Ok(None);
+    }
+    let mut stmt = conn
+        .prepare(
+            "SELECT ordinal, payload_json \
+             FROM orchestration_v2_projection_turn_items \
+             WHERE thread_id = ?1 AND type = 'user_message' \
+             ORDER BY ordinal",
+        )
+        .map_err(|e| format!("{}: {e}", s.file.display()))?;
+    let rows = stmt
+        .query_map([thread_id], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+        })
+        .map_err(|e| format!("{}: {e}", s.file.display()))?;
+    let (date, heading) = session_heading(s);
+    let mut dropped: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut units = Vec::new();
+    for row in rows {
+        let (ordinal, payload_json) = row.map_err(|e| format!("{}: {e}", s.file.display()))?;
+        let Ok(payload) = serde_json::from_str::<Value>(&payload_json) else {
+            continue;
+        };
+        if payload.get("idleCompaction").is_some_and(|v| !v.is_null()) {
+            *dropped.entry("compaction").or_default() += 1;
+            continue;
+        }
+        let automated = payload.get("scheduledTaskId").is_some_and(|v| !v.is_null())
+            || payload.get("senderThreadId").is_some_and(|v| !v.is_null())
+            || payload.get("linkedSender").is_some_and(|v| !v.is_null())
+            || payload
+                .get("createdBy")
+                .and_then(Value::as_str)
+                .is_some_and(|by| by != "user");
+        if automated {
+            *dropped.entry("brief").or_default() += 1;
+            continue;
+        }
+        let Some(raw) = payload.get("text").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(body) = clean_antigravity_text(raw) else {
+            continue;
+        };
+        if let Some(rule) = left_out(&body) {
+            *dropped.entry(rule).or_default() += 1;
+            continue;
+        }
+        let ord = usize::try_from(ordinal).unwrap_or(0);
+        units.push(Unit {
+            start: ord,
+            end: ord,
+            heading: heading.clone(),
+            body,
+        });
+    }
+    let anchor = format!("{}::thread:{thread_id}", s.listed);
+    Ok(Some(finish_loaded_session(
+        s, date, heading, anchor, units, dropped,
+    )))
+}
+
+/// One unit per message the student typed, at its transcript line (or turn-item
+/// ordinal for rotated T3 sessions). The messages left out are counted by rule
+/// in the row's `info.left_out`.
+pub fn load_session(s: &SessionDoc) -> Result<Option<Loaded>, String> {
+    if let SessionSource::TurnItems { thread_id } = &s.source {
+        return load_turn_items(s, thread_id);
+    }
+    let bytes = match std::fs::read(&s.file) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("{}: {e}", s.file.display())),
+    };
+    let text = String::from_utf8_lossy(&bytes);
+    let (date, heading) = session_heading(s);
+    let mut dropped: BTreeMap<&str, usize> = BTreeMap::new();
+    // Lazily read sibling `transcript_full.jsonl` only when a record truncates `content`.
+    let mut full_lines: Option<Option<Vec<String>>> = None;
+    let mut units = Vec::new();
+    for (i, line) in text.lines().enumerate() {
+        let Ok(v) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        let full_override = if v.get("type").and_then(Value::as_str) == Some("USER_INPUT")
+            && v.get("source").and_then(Value::as_str) == Some("USER_EXPLICIT")
+            && truncates_content(&v)
+        {
+            let loaded_full = full_lines.get_or_insert_with(|| {
+                let path = full_transcript_path(&s.file)?;
+                let raw = std::fs::read(path).ok()?;
+                Some(
+                    String::from_utf8_lossy(&raw)
+                        .lines()
+                        .map(String::from)
+                        .collect(),
+                )
+            });
+            loaded_full
+                .as_deref()
+                .and_then(|lines| full_content_from_lines(&v, i, lines))
+        } else {
+            None
+        };
+        let Some(body) = user_text_with_full(&v, full_override.as_deref()) else {
+            continue;
+        };
+        if let Some(rule) = left_out(&body) {
+            *dropped.entry(rule).or_default() += 1;
+            continue;
+        }
+        units.push(Unit {
+            start: i + 1,
+            end: i + 1,
+            heading: heading.clone(),
+            body,
+        });
+    }
+    Ok(Some(finish_loaded_session(
+        s,
+        date,
+        heading,
+        s.listed.clone(),
+        units,
+        dropped,
+    )))
 }
 
 /// The board's tasks from the cached export, or a notice why the board could
@@ -391,6 +865,311 @@ mod tests {
     }
 
     #[test]
+    fn reads_antigravity_user_input_and_strips_t3_wrappers() {
+        let text = |v: Value| user_text(&v);
+        // Plain Orca / standalone Antigravity USER_EXPLICIT record.
+        assert_eq!(
+            text(json!({
+                "type": "USER_INPUT",
+                "source": "USER_EXPLICIT",
+                "content": "<USER_REQUEST>\nCompare the bitemporal retrieval baselines.\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-12-26T12:00:00+09:00.\n</ADDITIONAL_METADATA>\n<USER_SETTINGS_CHANGE>\nModel Selection\n</USER_SETTINGS_CHANGE>"
+            }))
+            .as_deref(),
+            Some("Compare the bitemporal retrieval baselines.")
+        );
+        // Non-explicit USER_INPUT and SYSTEM_MESSAGE are skipped.
+        assert!(
+            text(json!({
+                "type": "USER_INPUT",
+                "source": "SYSTEM",
+                "content": "<USER_REQUEST>\nSystem prompt\n</USER_REQUEST>"
+            }))
+            .is_none()
+        );
+        assert!(
+            text(json!({
+                "type": "SYSTEM_MESSAGE",
+                "source": "SYSTEM",
+                "content": "The following is a <SYSTEM_MESSAGE>"
+            }))
+            .is_none()
+        );
+        // T3-wrapped record with <t3_code_instructions>, <user_request>, and <runtime_info>.
+        assert_eq!(
+            text(json!({
+                "type": "USER_INPUT",
+                "source": "USER_EXPLICIT",
+                "content": "<USER_REQUEST>\n<t3_code_instructions>\n## T3 Code interaction mode: Default\nBoilerplate rules.\n</t3_code_instructions>\n\n<user_request>\nExplain why FinQA recall dropped on restated filings.\n</user_request><runtime_info>In case you're asked: you are running in T3 Code through the Antigravity harness.</runtime_info>\nUse `t3_feedback` only when the user asks you to send T3 feedback.\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\ntime\n</ADDITIONAL_METADATA>"
+            }))
+            .as_deref(),
+            Some("Explain why FinQA recall dropped on restated filings.")
+        );
+        // T3 orchestration instructions variant.
+        assert_eq!(
+            text(json!({
+                "type": "USER_INPUT",
+                "source": "USER_EXPLICIT",
+                "content": "<USER_REQUEST>\n<t3_code_orchestration_instructions>Orchestration rules</t3_code_orchestration_instructions>\n\n<user_request>\nCheck the thesis milestones.\n</user_request>\n</USER_REQUEST>"
+            }))
+            .as_deref(),
+            Some("Check the thesis milestones.")
+        );
+        // Plain follow-up with trailing T3 <runtime_info>.
+        assert_eq!(
+            text(json!({
+                "type": "USER_INPUT",
+                "source": "USER_EXPLICIT",
+                "content": "<USER_REQUEST>\nSummarize slide eight.\n<runtime_info>In case you're asked: you are running in T3 Code through the Antigravity harness.</runtime_info>\n</USER_REQUEST>"
+            }))
+            .as_deref(),
+            Some("Summarize slide eight.")
+        );
+        // Truncated T3 boilerplate without closing tag never leaks.
+        assert!(
+            text(json!({
+                "type": "USER_INPUT",
+                "source": "USER_EXPLICIT",
+                "content": "<USER_REQUEST>\n<t3_code_instructions>\n## T3 Code interaction mode: Default..."
+            }))
+            .is_none()
+        );
+        // Side-chat framing + assistant citations + t3_context + attached image line.
+        assert_eq!(
+            text(json!({
+                "type": "USER_INPUT",
+                "source": "USER_EXPLICIT",
+                "content": "<USER_REQUEST>\n<t3_code_instructions>rules</t3_code_instructions>\n\n<user_request>\nYou are in a side chat beside the main thread. The main thread may still be running in the same worktree.\n\nUse t3_thread_read on thread abc.\n\nUser message:\n[assistant-quote-1] Could we audit the EDINET parser?\n\n<t3_context version=\"1\">\n<context kind=\"image\" id=\"1\">\nname: shot.png\n</context>\n</t3_context>\n\n<assistant_citations>\nThe following citations refer to earlier assistant responses.\n[{\"id\":\"assistant-quote-1\",\"citation\":{\"text\":\"Assistant prose should not appear\",\"comment\":\"Keep it concise\"}}]\n</assistant_citations>\n\n[Attached image \"shot.png\" is saved at: /Users/example/.t3/userdata/attachments/shot.png]\n</user_request>\n</USER_REQUEST>"
+            }))
+            .as_deref(),
+            Some("Could we audit the EDINET parser?\nKeep it concise")
+        );
+        // Attachment-only messages drop cleanly.
+        assert!(
+            text(json!({
+                "type": "USER_INPUT",
+                "source": "USER_EXPLICIT",
+                "content": "<USER_REQUEST>\n[Attached image \"a.jpg\" is saved at: /tmp/a.jpg]\n</USER_REQUEST>"
+            }))
+            .is_none()
+        );
+        assert!(
+            text(json!({
+                "type": "USER_INPUT",
+                "source": "USER_EXPLICIT",
+                "content": "<USER_REQUEST>\n[Attached file \"report.pdf\" is saved at: /tmp/report.pdf]\n</USER_REQUEST>"
+            }))
+            .is_none()
+        );
+        assert!(
+            text(json!({
+                "type": "USER_INPUT",
+                "source": "USER_EXPLICIT",
+                "content": "<USER_REQUEST>\n[User attached one or more files without additional text. Respond using the conversation context and the attached files.]\n</USER_REQUEST>"
+            }))
+            .is_none()
+        );
+        // Prose mentioning `<t3_code_instructions>` mid-sentence is preserved.
+        assert_eq!(
+            text(json!({
+                "type": "USER_INPUT",
+                "source": "USER_EXPLICIT",
+                "content": "<USER_REQUEST>\nWhy does <t3_code_instructions> show up in chat?\n</USER_REQUEST>"
+            }))
+            .as_deref(),
+            Some("Why does <t3_code_instructions> show up in chat?")
+        );
+    }
+
+    #[test]
+    fn antigravity_truncated_content_falls_back_to_sibling_full_transcript() {
+        let dir = tempfile::tempdir().unwrap();
+        let compact = dir.path().join("transcript.jsonl");
+        let full = dir.path().join("transcript_full.jsonl");
+        std::fs::write(
+            &compact,
+            [
+                json!({
+                    "step_index": 0,
+                    "source": "USER_EXPLICIT",
+                    "type": "USER_INPUT",
+                    "content": "<USER_REQUEST>\n<t3_code_instructions>\n## T3 Code...",
+                    "truncated_fields": ["content"]
+                })
+                .to_string(),
+                json!({
+                    "step_index": 1,
+                    "source": "MODEL",
+                    "type": "PLANNER_RESPONSE",
+                    "content": "ignored model output"
+                })
+                .to_string(),
+                json!({
+                    "step_index": 2,
+                    "source": "USER_EXPLICIT",
+                    "type": "USER_INPUT",
+                    "content": "<USER_REQUEST>\nFollow up on the FinQA audit.\n</USER_REQUEST>"
+                })
+                .to_string(),
+            ]
+            .join("\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            &full,
+            [
+                json!({
+                    "step_index": 0,
+                    "source": "USER_EXPLICIT",
+                    "type": "USER_INPUT",
+                    "content": "<USER_REQUEST>\n<t3_code_instructions>\n## T3 Code boilerplate\n</t3_code_instructions>\n\n<user_request>\nCheck the EDGAR restatement table.\n</user_request><runtime_info>In case you're asked: you are running in T3 Code.</runtime_info>\n</USER_REQUEST>"
+                })
+                .to_string(),
+                json!({
+                    "step_index": 1,
+                    "source": "MODEL",
+                    "type": "PLANNER_RESPONSE",
+                    "content": "ignored model output"
+                })
+                .to_string(),
+                json!({
+                    "step_index": 2,
+                    "source": "USER_EXPLICIT",
+                    "type": "USER_INPUT",
+                    "content": "<USER_REQUEST>\nFollow up on the FinQA audit.\n</USER_REQUEST>"
+                })
+                .to_string(),
+            ]
+            .join("\n"),
+        )
+        .unwrap();
+        let doc = SessionDoc {
+            title: Some("EDGAR audit".into()),
+            start: Some("2026-12-20T09:00:00Z".into()),
+            listed: compact.to_string_lossy().into_owned(),
+            file: compact,
+            source: SessionSource::Transcript,
+        };
+        let loaded = load_session(&doc).unwrap().unwrap();
+        let seen: Vec<(usize, &str)> = loaded
+            .units
+            .iter()
+            .map(|u| (u.start, u.body.as_str()))
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                (1, "Check the EDGAR restatement table."),
+                (3, "Follow up on the FinQA audit."),
+            ]
+        );
+    }
+
+    #[test]
+    fn turn_items_sqlite_loads_only_user_authored_messages_and_logs_left_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("statev2.sqlite");
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE orchestration_v2_projection_turn_items (
+                turn_item_id TEXT PRIMARY KEY,
+                thread_id TEXT NOT NULL,
+                ordinal INTEGER NOT NULL,
+                type TEXT NOT NULL,
+                status TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                payload_json TEXT NOT NULL
+            );",
+        )
+        .unwrap();
+        let rows = [
+            (
+                "ti-1",
+                "t-1",
+                1,
+                "user_message",
+                json!({"createdBy": "user", "text": "Compare BM25 and dense retrieval on FinQA."}),
+            ),
+            (
+                "ti-2",
+                "t-1",
+                2,
+                "assistant_message",
+                json!({"text": "assistant reply should never be indexed"}),
+            ),
+            (
+                "ti-3",
+                "t-1",
+                3,
+                "user_message",
+                json!({"createdBy": "user", "scheduledTaskId": "sched-1", "text": "Weekly scheduled E5 recheck prompt."}),
+            ),
+            (
+                "ti-4",
+                "t-1",
+                4,
+                "user_message",
+                json!({"createdBy": "agent", "senderThreadId": "t-parent", "text": "Agent to agent delegation brief."}),
+            ),
+            (
+                "ti-5",
+                "t-1",
+                5,
+                "user_message",
+                json!({"createdBy": "user", "idleCompaction": {"reason": "idle"}, "text": "Compaction summary text."}),
+            ),
+            (
+                "ti-6",
+                "t-1",
+                6,
+                "user_message",
+                json!({"createdBy": "user", "text": "yes please"}),
+            ),
+            (
+                "ti-7",
+                "t-2",
+                1,
+                "user_message",
+                json!({"createdBy": "user", "text": "Another thread message must stay separate."}),
+            ),
+        ];
+        for (id, tid, ord, kind, payload) in rows {
+            conn.execute(
+                "INSERT INTO orchestration_v2_projection_turn_items \
+                 (turn_item_id, thread_id, ordinal, type, status, updated_at, payload_json) \
+                 VALUES (?1, ?2, ?3, ?4, 'completed', '2026-12-01T00:00:00Z', ?5)",
+                rusqlite::params![id, tid, ord, kind, payload.to_string()],
+            )
+            .unwrap();
+        }
+        drop(conn);
+
+        let doc = SessionDoc {
+            title: Some("FinQA thread".into()),
+            start: Some("2026-12-01T10:00:00Z".into()),
+            listed: "~/.t3/userdata/statev2.sqlite".into(),
+            file: db,
+            source: SessionSource::TurnItems {
+                thread_id: "t-1".into(),
+            },
+        };
+        let loaded = load_session(&doc).unwrap().unwrap();
+        assert_eq!(
+            loaded.row.anchor.as_deref(),
+            Some("~/.t3/userdata/statev2.sqlite::thread:t-1")
+        );
+        assert_eq!(loaded.units.len(), 1);
+        assert_eq!(loaded.units[0].start, 1);
+        assert_eq!(
+            loaded.units[0].body,
+            "Compare BM25 and dense retrieval on FinQA."
+        );
+        assert_eq!(
+            loaded.row.info,
+            Some(json!({"left_out": {"brief": 2, "compaction": 1, "short": 1}}))
+        );
+    }
+
+    #[test]
     fn injected_and_short_messages_are_left_out_by_rule() {
         assert_eq!(
             left_out("This session is being continued from a previous conversation that ran out"),
@@ -401,6 +1180,28 @@ mod tests {
             Some("brief")
         );
         assert_eq!(left_out("the user answered ask 4: use B"), Some("wake-up"));
+        assert_eq!(
+            left_out(
+                "[T3 Code: scheduled task \"s1\" sent this prompt, not the user typing in this chat.]\n\nRun E5"
+            ),
+            Some("brief")
+        );
+        assert_eq!(
+            left_out(
+                "[T3 Code: the agent in T3 thread \"t1\" sent this message, not the user.]\n\nUpdate"
+            ),
+            Some("brief")
+        );
+        assert_eq!(
+            left_out("# Worker\n\nYou do one assigned task in your own worktree."),
+            Some("brief")
+        );
+        assert_eq!(
+            left_out(
+                "Pull request #350 (https://github.com/o/r/pull/350) was merged into main by u as abc, so T3 Code stopped watching it."
+            ),
+            Some("wake-up")
+        );
         assert_eq!(left_out("yes please"), Some("short"));
         assert_eq!(left_out("Why does HiREC win?"), None);
     }
