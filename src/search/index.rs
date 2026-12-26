@@ -410,7 +410,16 @@ fn write_new(ctx: &Context, tmp: &Path) -> Result<Said, String> {
             }
             said.add(&listing);
         }
-        if let Some(papers) = graph::papers_changed(ctx, &tx)? {
+        let (papers, paper_info) = graph::papers_changed(ctx, &tx, &mut resolver)?;
+        if let Some(info) = paper_info
+            && !said
+                .info
+                .iter()
+                .any(|s| s.contains("from the main checkout"))
+        {
+            said.info.push(info);
+        }
+        if let Some(papers) = papers {
             graph::write_papers(&tx, &papers)?;
         }
         // A build may replace a corrupt file: when its anchors do not read,
@@ -485,7 +494,15 @@ fn refresh(ctx: &Context, conn: &mut Connection) -> Result<(Option<String>, Said
         }
     }
     let new_scopes = ctx.scopes.iter().any(|s| !have.contains(s));
-    let papers = graph::papers_changed(ctx, conn)?;
+    let (papers, paper_info) = graph::papers_changed(ctx, conn, &mut resolver)?;
+    if let Some(info) = paper_info
+        && !said
+            .info
+            .iter()
+            .any(|s| s.contains("from the main checkout"))
+    {
+        said.info.push(info);
+    }
     if changed.is_empty() && gone.is_empty() && !new_scopes && papers.is_none() {
         return Ok((None, said));
     }
