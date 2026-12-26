@@ -605,3 +605,224 @@ fn rm_of_antigravity_and_orca_scratch_copies_is_allowed() {
         .is_some()
     );
 }
+
+/// Set up a bare `origin` remote on `branch`, a `proj` checkout at the initial
+/// commit (containing one tracked run), and a separate `other` clone that
+/// pushes extra commits to `origin` before `proj` fetches them.
+fn project_with_origin(
+    ceiling: &Path,
+    branch: &str,
+) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
+    let bare = ceiling.join("origin.git");
+    std::fs::create_dir_all(&bare).unwrap();
+    git(&bare, ceiling, &["init", "--bare", "-q", "-b", branch]);
+
+    let p = ceiling.join("proj");
+    write(&p, "research.toml", "[project]\nname = \"demo\"\n");
+    write(
+        &p,
+        ".research/lab/checks/20261112T000000.000Z.jsonl",
+        "{\"id\":0}\n",
+    );
+    git(&p, ceiling, &["init", "-q", "-b", branch]);
+    git(&p, ceiling, &["add", "-A"]);
+    git(&p, ceiling, &["commit", "-qm", "init"]);
+    git(
+        &p,
+        ceiling,
+        &["remote", "add", "origin", bare.to_str().unwrap()],
+    );
+    git(&p, ceiling, &["push", "-q", "-u", "origin", branch]);
+
+    let other = ceiling.join("other");
+    clone_into(&bare, &other, ceiling);
+    (bare, p, other)
+}
+
+#[test]
+fn rm_and_unlink_allow_untracked_runs_matching_origin_head_and_fallbacks() {
+    let dir = tempfile::tempdir().unwrap();
+    let c = dir.path();
+    let (_bare, p, other) = project_with_origin(c, "main");
+
+    let run1 = ".research/lab/checks/20261112T010000.000Z.jsonl";
+    let run2 = ".research/lab/checks/20261112T020000.000Z.jsonl";
+    let body1 = "{\"rule\":\"r1\",\"status\":\"pass\"}\n";
+    let body2 = "{\"rule\":\"r2\",\"status\":\"pass\"}\n";
+
+    // Another worktree merges both runs to origin/main; proj only fetches.
+    write(&other, run1, body1);
+    write(&other, run2, body2);
+    git(&other, c, &["add", "-A"]);
+    git(&other, c, &["commit", "-qm", "add runs"]);
+    git(&other, c, &["push", "-q", "origin", "main"]);
+
+    git(&p, c, &["fetch", "-q", "origin"]);
+    git(&p, c, &["remote", "set-head", "origin", "-a"]);
+
+    // Place identical untracked copies in proj (as left by an earlier session).
+    write(&p, run1, body1);
+    write(&p, run2, body2);
+
+    // Single, multiple, flag, `--`, quoted, unlink, relative-cwd, and chained pull forms.
+    for command in [
+        format!("rm {run1}"),
+        format!("rm -f {run1}"),
+        format!("rm -- {run1}"),
+        format!("rm '{run1}'"),
+        format!("rm \"{run1}\""),
+        format!("rm {run1} {run2}"),
+        format!("rm -f -- {run1} {run2}"),
+        format!("unlink {run1}"),
+        format!("unlink -- {run1}"),
+        format!("rm {run1} && git pull --ff-only origin main"),
+        "rm .research/lab/checks/20261112T01*.jsonl".to_string(),
+        "cd .research/lab && rm checks/20261112T010000.000Z.jsonl".to_string(),
+        "cd .research && rm lab/checks/20261112T010000.000Z.jsonl".to_string(),
+    ] {
+        assert_eq!(refusal(c, &bash(&p, &command)), None, "refused: {command}");
+    }
+    assert_eq!(
+        refusal(
+            c,
+            &bash(
+                &p.join(".research/lab/checks"),
+                "rm 20261112T010000.000Z.jsonl 20261112T020000.000Z.jsonl"
+            )
+        ),
+        None
+    );
+
+    // Fallback to origin/main when origin/HEAD is absent.
+    git(&p, c, &["remote", "set-head", "origin", "-d"]);
+    assert_eq!(refusal(c, &bash(&p, &format!("rm {run1} {run2}"))), None);
+    assert_eq!(refusal(c, &bash(&p, &format!("unlink {run1}"))), None);
+
+    // Fallback to origin/master when both origin/HEAD and origin/main are absent.
+    let dir_m = tempfile::tempdir().unwrap();
+    let cm = dir_m.path();
+    let (_bare_m, pm, other_m) = project_with_origin(cm, "master");
+    write(&other_m, run1, body1);
+    git(&other_m, cm, &["add", "-A"]);
+    git(&other_m, cm, &["commit", "-qm", "add run on master"]);
+    git(&other_m, cm, &["push", "-q", "origin", "master"]);
+    git(&pm, cm, &["fetch", "-q", "origin"]);
+    write(&pm, run1, body1);
+    assert_eq!(refusal(cm, &bash(&pm, &format!("rm {run1}"))), None);
+}
+
+#[test]
+fn rm_still_refuses_non_matching_tracked_symlink_dir_and_mixed_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let c = dir.path();
+    let (_bare, p, other) = project_with_origin(c, "main");
+
+    let tracked = ".research/lab/checks/20261112T000000.000Z.jsonl";
+    let matching = ".research/lab/checks/20261112T010000.000Z.jsonl";
+    let differing = ".research/lab/checks/20261112T020000.000Z.jsonl";
+    let absent = ".research/lab/checks/20261112T030000.000Z.jsonl";
+    let staged = ".research/lab/checks/20261112T040000.000Z.jsonl";
+    let link_run = ".research/lab/checks/20261112T050000.000Z.jsonl";
+    let dir_run = ".research/lab/checks/20261112T060000.000Z.jsonl";
+    let origin_link = ".research/lab/checks/20261112T070000.000Z.jsonl";
+
+    let matching_body = "{\"id\":1}\n";
+    let differing_origin_body = "{\"id\":2,\"v\":\"origin\"}\n";
+    let staged_body = "{\"id\":4}\n";
+
+    // Push matching, differing, staged, link_run, dir_run, and an origin symlink to origin/main.
+    write(&other, matching, matching_body);
+    write(&other, differing, differing_origin_body);
+    write(&other, staged, staged_body);
+    write(&other, link_run, matching_body);
+    write(&other, dir_run, "{\"id\":6}\n");
+    std::os::unix::fs::symlink("20261112T010000.000Z.jsonl", other.join(origin_link)).unwrap();
+    git(&other, c, &["add", "-A"]);
+    git(&other, c, &["commit", "-qm", "add runs"]);
+    git(&other, c, &["push", "-q", "origin", "main"]);
+
+    // Also push a stale origin/master containing `absent` to verify origin/HEAD does not fall back.
+    git(&other, c, &["checkout", "-qb", "master"]);
+    write(&other, absent, "{\"id\":3}\n");
+    git(&other, c, &["add", "-A"]);
+    git(&other, c, &["commit", "-qm", "master-only run"]);
+    git(&other, c, &["push", "-q", "origin", "master"]);
+
+    git(&p, c, &["fetch", "-q", "origin"]);
+    git(&p, c, &["remote", "set-head", "origin", "main"]);
+
+    // Local untracked files in proj.
+    write(&p, matching, matching_body);
+    write(&p, differing, "{\"id\":2,\"v\":\"local\"}\n");
+    write(&p, absent, "{\"id\":3}\n");
+    write(&p, staged, staged_body);
+    git(&p, c, &["add", staged]);
+    // A symlink whose target has identical content to origin/HEAD:link_run.
+    std::os::unix::fs::symlink(p.join(matching), p.join(link_run)).unwrap();
+    // A directory whose name ends in `.jsonl`.
+    std::fs::create_dir_all(p.join(dir_run)).unwrap();
+    // A regular file whose bytes equal the symlink target stored in origin_link (mode 120000).
+    write(&p, origin_link, "20261112T010000.000Z.jsonl");
+
+    // Sanity: the valid matching run alone is allowed.
+    assert_eq!(refusal(c, &bash(&p, &format!("rm {matching}"))), None);
+
+    for command in [
+        // Differs from origin.
+        format!("rm {differing}"),
+        format!("unlink {differing}"),
+        // Absent on origin/HEAD (even though present on stale origin/master).
+        format!("rm {absent}"),
+        // Already tracked in HEAD/index (even though identical to origin).
+        format!("rm {tracked}"),
+        // Staged in index (even though identical to origin and not in HEAD).
+        format!("rm {staged}"),
+        // Symlink (even though target bytes match origin).
+        format!("rm {link_run}"),
+        // Origin entry is a symlink (mode 120000), not a regular file blob.
+        format!("rm {origin_link}"),
+        // Directory targets (both checks dir and a `.jsonl`-named directory).
+        "rm -rf .research/lab/checks".to_string(),
+        "rm -rf .research/lab/checks/".to_string(),
+        format!("rm -rf {dir_run}"),
+        // Mixed matching + non-matching operands.
+        format!("rm {matching} {differing}"),
+        format!("rm {matching} {absent}"),
+        format!("rm {matching} {tracked}"),
+        format!("rm {matching} {link_run}"),
+        format!("rm -rf {matching} .research/lab/checks"),
+        // Glob that expands to include tracked/non-matching runs.
+        "rm .research/lab/checks/*.jsonl".to_string(),
+        // Non-rm/unlink mutations remain refused even on a matching untracked run.
+        format!("mv {matching} /tmp/moved.jsonl"),
+        format!("git rm {matching}"),
+        format!("echo '{{}}' > {matching}"),
+        format!("echo '{{}}' >> {matching}"),
+        format!("printf '%s\\n' {matching} | xargs rm"),
+        format!("printf '%s\\n' {matching} | xargs rm {matching}"),
+    ] {
+        assert!(
+            refusal(c, &bash(&p, &command)).is_some(),
+            "not refused: {command}"
+        );
+    }
+
+    // Edit/Write on a matching untracked run remain refused.
+    for tool in ["Edit", "Write", "MultiEdit"] {
+        let event = json!({"tool_name": tool, "cwd": p,
+                           "tool_input": {"file_path": p.join(matching)}});
+        assert!(refusal(c, &event).is_some(), "{tool} not refused");
+    }
+
+    // A file removed from index via `git rm --cached` but still in HEAD is still refused.
+    git(&p, c, &["rm", "--cached", "-q", tracked]);
+    assert!(refusal(c, &bash(&p, &format!("rm {tracked}"))).is_some());
+
+    // A repo with no origin remote refuses rm even on an untracked run.
+    let no_origin_dir = tempfile::tempdir().unwrap();
+    let nc = no_origin_dir.path();
+    let np = project(nc);
+    let untracked = ".research/lab/checks/20261112T090000.000Z.jsonl";
+    write(&np, untracked, "{}\n");
+    assert!(refusal(nc, &bash(&np, &format!("rm {untracked}"))).is_some());
+}
