@@ -21,12 +21,28 @@ fn isolated<'c>(c: &'c mut Command, ceiling: &Path) -> &'c mut Command {
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
         .env_remove("GIT_INDEX_FILE")
+        .env_remove("CLAUDE_PROJECT_DIR")
+        .env_remove("ANTIGRAVITY_APP_DATA_DIR")
+        .env_remove("XDG_CONFIG_HOME")
+        .env_remove("XDG_DATA_HOME")
 }
 
-/// The refusal reason for one PreToolUse event, or `None` when the hook
-/// allows it; asserts exit 0.
-fn refusal(ceiling: &Path, event: &Value) -> Option<String> {
-    let mut child = isolated(&mut Command::new("sh"), ceiling)
+/// The refusal reason for one PreToolUse event with extra environment
+/// overrides, or `None` when the hook allows it; asserts exit 0.
+fn refusal_env(ceiling: &Path, env: &[(&str, Option<&Path>)], event: &Value) -> Option<String> {
+    let mut cmd = Command::new("sh");
+    isolated(&mut cmd, ceiling);
+    for (k, v) in env {
+        match v {
+            Some(path) => {
+                cmd.env(k, path);
+            }
+            None => {
+                cmd.env_remove(k);
+            }
+        }
+    }
+    let mut child = cmd
         .arg(HOOK)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -49,6 +65,15 @@ fn refusal(ceiling: &Path, event: &Value) -> Option<String> {
     assert_eq!(h["hookEventName"], "PreToolUse");
     assert_eq!(h["permissionDecision"], "deny");
     Some(h["permissionDecisionReason"].as_str().unwrap().to_string())
+}
+
+/// The refusal reason for one PreToolUse event, or `None` when the hook
+/// allows it; asserts exit 0. Sets `CLAUDE_PROJECT_DIR` to the test project
+/// under `ceiling` so projects built in the system temp folder are not hidden
+/// by the `$TMPDIR`/`/tmp` scratch exemption.
+fn refusal(ceiling: &Path, event: &Value) -> Option<String> {
+    let proj = ceiling.join("proj");
+    refusal_env(ceiling, &[("CLAUDE_PROJECT_DIR", Some(&proj))], event)
 }
 
 fn bash(cwd: &Path, command: &str) -> Value {
@@ -237,4 +262,346 @@ fn git_clean_is_refused_while_a_run_is_untracked() {
     git(&p, c, &["commit", "-qm", "ignore"]);
     assert_eq!(refusal(c, &bash(&p, "git clean -fd")), None);
     assert!(refusal(c, &bash(&p, "git clean -fdx")).is_some());
+}
+
+fn clone_into(src: &Path, dst: &Path, ceiling: &Path) {
+    let out = isolated(&mut Command::new("git"), ceiling)
+        .args(["clone", "-q"])
+        .arg(src)
+        .arg(dst)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "git clone: {out:?}");
+    assert!(
+        dst.join(".research/lab/checks/20261112T000000.000Z.jsonl")
+            .exists()
+    );
+    assert!(dst.join(".git").exists());
+}
+
+fn archive_into(src: &Path, dst: &Path, ceiling: &Path) {
+    std::fs::create_dir_all(dst).unwrap();
+    let archive = isolated(&mut Command::new("git"), ceiling)
+        .args(["archive", "HEAD"])
+        .current_dir(src)
+        .output()
+        .unwrap();
+    assert!(archive.status.success(), "git archive: {archive:?}");
+    let mut tar = Command::new("tar")
+        .args(["-x", "-C"])
+        .arg(dst)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    tar.stdin
+        .take()
+        .unwrap()
+        .write_all(&archive.stdout)
+        .unwrap();
+    let out = tar.wait_with_output().unwrap();
+    assert!(out.status.success(), "tar -x: {out:?}");
+    assert!(
+        dst.join(".research/lab/checks/20261112T000000.000Z.jsonl")
+            .exists()
+    );
+    assert!(!dst.join(".git").exists());
+}
+
+#[test]
+fn rm_of_scratch_copy_under_tmpdir_or_tmp_is_allowed() {
+    // Build the real project under target/tmp so it sits outside /tmp,
+    // /private/tmp, and $TMPDIR on both Linux and macOS.
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let c = dir.path();
+    let p = project(c);
+    let tmp = c.join("tmp");
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    let clone = tmp.join("clone");
+    clone_into(&p, &clone, c);
+    let extract = tmp.join("extract");
+    archive_into(&p, &extract, c);
+
+    // Allowed under $TMPDIR both with and without $CLAUDE_PROJECT_DIR.
+    for target in [&clone, &extract] {
+        let cmd = format!("rm -rf {}", target.display());
+        assert_eq!(
+            refusal_env(
+                c,
+                &[("TMPDIR", Some(&tmp)), ("CLAUDE_PROJECT_DIR", Some(&p)),],
+                &bash(&p, &cmd),
+            ),
+            None,
+            "refused with CLAUDE_PROJECT_DIR: {cmd}"
+        );
+        assert_eq!(
+            refusal_env(c, &[("TMPDIR", Some(&tmp))], &bash(&p, &cmd)),
+            None,
+            "refused without CLAUDE_PROJECT_DIR: {cmd}"
+        );
+    }
+
+    // The real project is still refused with and without $CLAUDE_PROJECT_DIR.
+    for cmd in [
+        format!("rm -rf {}", p.display()),
+        "rm -rf .research".to_string(),
+    ] {
+        assert!(
+            refusal_env(
+                c,
+                &[("TMPDIR", Some(&tmp)), ("CLAUDE_PROJECT_DIR", Some(&p)),],
+                &bash(&p, &cmd),
+            )
+            .is_some(),
+            "not refused with CLAUDE_PROJECT_DIR: {cmd}"
+        );
+        assert!(
+            refusal_env(c, &[("TMPDIR", Some(&tmp))], &bash(&p, &cmd)).is_some(),
+            "not refused without CLAUDE_PROJECT_DIR: {cmd}"
+        );
+    }
+
+    // Mixed scratch + real project target is still refused.
+    let mixed = format!("rm -rf {} {}", clone.display(), p.display());
+    assert!(refusal_env(c, &[("TMPDIR", Some(&tmp))], &bash(&p, &mixed)).is_some());
+
+    // git rm is not exempted even in a scratch clone.
+    assert!(
+        refusal_env(
+            c,
+            &[("TMPDIR", Some(&tmp))],
+            &bash(&clone, "git rm -r .research/lab"),
+        )
+        .is_some()
+    );
+
+    // A misconfigured TMPDIR=/ cannot exempt the real project.
+    assert!(
+        refusal_env(
+            c,
+            &[("TMPDIR", Some(Path::new("/")))],
+            &bash(&p, &format!("rm -rf {}", p.display())),
+        )
+        .is_some()
+    );
+
+    // Scratch copies under /tmp (and /private/tmp where present) are allowed
+    // even when $TMPDIR points elsewhere.
+    let sys_tmp = tempfile::tempdir_in("/tmp").unwrap();
+    let tmp_clone = sys_tmp.path().join("clone");
+    clone_into(&p, &tmp_clone, c);
+    assert_eq!(
+        refusal_env(
+            c,
+            &[("TMPDIR", Some(&tmp)), ("CLAUDE_PROJECT_DIR", Some(&p))],
+            &bash(&p, &format!("rm -rf {}", tmp_clone.display())),
+        ),
+        None
+    );
+    if Path::new("/private/tmp").is_dir() {
+        let priv_clone = Path::new("/private/tmp")
+            .join(sys_tmp.path().file_name().unwrap())
+            .join("clone");
+        assert_eq!(
+            refusal_env(
+                c,
+                &[("TMPDIR", Some(&tmp)), ("CLAUDE_PROJECT_DIR", Some(&p))],
+                &bash(&p, &format!("rm -rf {}", priv_clone.display())),
+            ),
+            None
+        );
+    }
+}
+
+#[test]
+fn rm_of_scratch_copy_resolves_symlinks_and_refuses_links_to_projects() {
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let c = dir.path();
+    let p = project(c);
+
+    let real_tmp = c.join("real-tmp");
+    std::fs::create_dir_all(&real_tmp).unwrap();
+    let link_tmp = c.join("link-tmp");
+    std::os::unix::fs::symlink(&real_tmp, &link_tmp).unwrap();
+
+    let clone = real_tmp.join("clone");
+    clone_into(&p, &clone, c);
+
+    // Both $TMPDIR and target are resolved through symlinks (`pwd -P`), so
+    // symlinked vs canonical paths match in both directions.
+    assert_eq!(
+        refusal_env(
+            c,
+            &[("TMPDIR", Some(&link_tmp))],
+            &bash(&p, &format!("rm -rf {}", clone.display())),
+        ),
+        None
+    );
+    assert_eq!(
+        refusal_env(
+            c,
+            &[("TMPDIR", Some(&real_tmp))],
+            &bash(&p, &format!("rm -rf {}", link_tmp.join("clone").display())),
+        ),
+        None
+    );
+
+    // A symlink under $TMPDIR pointing into a project holding runs is refused.
+    let link_to_proj = real_tmp.join("link-to-proj");
+    std::os::unix::fs::symlink(&p, &link_to_proj).unwrap();
+    let cmd = format!("rm -rf {}", link_to_proj.display());
+    assert!(refusal_env(c, &[("TMPDIR", Some(&real_tmp))], &bash(&p, &cmd)).is_some());
+    assert!(
+        refusal_env(
+            c,
+            &[
+                ("TMPDIR", Some(&real_tmp)),
+                ("CLAUDE_PROJECT_DIR", Some(&p)),
+            ],
+            &bash(&p, &cmd),
+        )
+        .is_some()
+    );
+
+    // A real directory under $TMPDIR whose `.research` is a symlink into a
+    // real project is also refused.
+    let wrap = real_tmp.join("wrap");
+    std::fs::create_dir_all(&wrap).unwrap();
+    std::os::unix::fs::symlink(p.join(".research"), wrap.join(".research")).unwrap();
+    assert!(
+        refusal_env(
+            c,
+            &[("TMPDIR", Some(&real_tmp))],
+            &bash(&p, &format!("rm -rf {}", wrap.display())),
+        )
+        .is_some()
+    );
+
+    // A project inside $TMPDIR designated by $CLAUDE_PROJECT_DIR, and a link
+    // to it under $TMPDIR, are both refused.
+    let in_tmp_proj = real_tmp.join("active-proj");
+    clone_into(&p, &in_tmp_proj, c);
+    let link_to_in_tmp = real_tmp.join("link-to-active");
+    std::os::unix::fs::symlink(&in_tmp_proj, &link_to_in_tmp).unwrap();
+    for target in [&in_tmp_proj, &link_to_in_tmp] {
+        assert!(
+            refusal_env(
+                c,
+                &[
+                    ("TMPDIR", Some(&real_tmp)),
+                    ("CLAUDE_PROJECT_DIR", Some(&in_tmp_proj)),
+                ],
+                &bash(&in_tmp_proj, &format!("rm -rf {}", target.display())),
+            )
+            .is_some(),
+            "not refused: {}",
+            target.display()
+        );
+    }
+}
+
+#[test]
+fn rm_of_antigravity_and_orca_scratch_copies_is_allowed() {
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let c = dir.path();
+    let p = project(c);
+    let other_tmp = c.join("other-tmp");
+    std::fs::create_dir_all(&other_tmp).unwrap();
+
+    // Antigravity default brain scratch: $HOME/.gemini/antigravity-cli/brain/<id>/scratch/
+    let brain_copy = c.join(".gemini/antigravity-cli/brain/conv-1/scratch/copy");
+    clone_into(&p, &brain_copy, c);
+    assert_eq!(
+        refusal_env(
+            c,
+            &[("TMPDIR", Some(&other_tmp))],
+            &bash(&p, &format!("rm -rf {}", brain_copy.display())),
+        ),
+        None
+    );
+
+    // Symlink inside brain scratch pointing to real project is refused.
+    let brain_link = c.join(".gemini/antigravity-cli/brain/conv-1/scratch/link");
+    std::os::unix::fs::symlink(&p, &brain_link).unwrap();
+    assert!(
+        refusal_env(
+            c,
+            &[("TMPDIR", Some(&other_tmp))],
+            &bash(&p, &format!("rm -rf {}", brain_link.display())),
+        )
+        .is_some()
+    );
+
+    // Non-scratch subdirectory under brain is still refused.
+    let brain_other = c.join(".gemini/antigravity-cli/brain/conv-1/other/copy");
+    clone_into(&p, &brain_other, c);
+    assert!(
+        refusal_env(
+            c,
+            &[("TMPDIR", Some(&other_tmp))],
+            &bash(&p, &format!("rm -rf {}", brain_other.display())),
+        )
+        .is_some()
+    );
+
+    // Antigravity custom app data dir via $ANTIGRAVITY_APP_DATA_DIR.
+    let app_data = c.join("agy-data");
+    let custom_brain_copy = app_data.join("brain/conv-2/scratch/copy");
+    clone_into(&p, &custom_brain_copy, c);
+    assert_eq!(
+        refusal_env(
+            c,
+            &[
+                ("TMPDIR", Some(&other_tmp)),
+                ("ANTIGRAVITY_APP_DATA_DIR", Some(&app_data)),
+            ],
+            &bash(&p, &format!("rm -rf {}", custom_brain_copy.display())),
+        ),
+        None
+    );
+
+    // Orca chat-scratch on macOS (contains a space in "Application Support").
+    let orca_sess = c.join("Library/Application Support/orca/chat-scratch/sess-1");
+    let orca_copy = orca_sess.join("copy");
+    clone_into(&p, &orca_copy, c);
+    assert_eq!(
+        refusal_env(
+            c,
+            &[("TMPDIR", Some(&other_tmp))],
+            &bash(&orca_sess, "rm -rf copy"),
+        ),
+        None
+    );
+
+    // Orca chat-scratch via $XDG_DATA_HOME.
+    let xdg_data = c.join("xdg-data");
+    let xdg_copy = xdg_data.join("orca/chat-scratch/sess-2/copy");
+    clone_into(&p, &xdg_copy, c);
+    assert_eq!(
+        refusal_env(
+            c,
+            &[
+                ("TMPDIR", Some(&other_tmp)),
+                ("XDG_DATA_HOME", Some(&xdg_data)),
+            ],
+            &bash(&p, &format!("rm -rf {}", xdg_copy.display())),
+        ),
+        None
+    );
+
+    // Edit/Write and rm on the real project remain refused without $CLAUDE_PROJECT_DIR.
+    let run = ".research/lab/checks/20261112T000000.000Z.jsonl";
+    let write_ev =
+        json!({"tool_name": "Write", "cwd": p, "tool_input": {"file_path": p.join(run)}});
+    assert!(refusal_env(c, &[("TMPDIR", Some(&other_tmp))], &write_ev).is_some());
+    assert!(
+        refusal_env(
+            c,
+            &[("TMPDIR", Some(&other_tmp))],
+            &bash(&p, &format!("rm -rf {}", p.display())),
+        )
+        .is_some()
+    );
 }

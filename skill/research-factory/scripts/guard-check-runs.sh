@@ -20,7 +20,11 @@
 #   redirect (`>` or `>>`) into it.
 # - rm, rmdir or `git rm` of a directory that holds stored runs (the checks
 #   directory, .research/lab, .research, or a project root that has them),
-#   also through a glob such as `.research/lab/*`.
+#   also through a glob such as `.research/lab/*`. For rm and rmdir, a target
+#   whose directory and checks directory both resolve under a scratch root
+#   ($TMPDIR, /tmp, /private/tmp, Antigravity brain/*/scratch, or Orca
+#   chat-scratch) and outside $CLAUDE_PROJECT_DIR is allowed, so scratch
+#   clones and extracts can be cleaned up.
 # - `find -delete` or `find -exec rm` from such a directory, unless its -name
 #   or -path tests cannot match a run, or it has `-type d`.
 # - `git clean` without -n or --dry-run while the repository has untracked
@@ -113,20 +117,96 @@ names_runs() {
 
 # Whether path $1 is a stored run or a directory that holds stored runs: a
 # checks directory with runs, or .research/lab, .research or a project root
-# above one. Sets `run` to one stored run below it, and `d` to $1 without
-# links. Leaves pathname expansion off, as `scan` has it.
-d="" run=""
+# above one. Sets `run` to one stored run below it, `d` to $1 without links,
+# and `run_dir` to the checks directory without links. Leaves pathname
+# expansion off, as `scan` has it.
+d="" run="" run_dir=""
 holds_runs() {
+    d="" run="" run_dir=""
     case "$1" in */.research/lab/checks/*) run=$1; return 0 ;; esac
     d=$(cd "$1" 2>/dev/null && pwd -P) || return 1
     set +f
     for c in "$d" "$d/.research/lab/checks" "$d/lab/checks" "$d/checks"; do
         case "$c" in */.research/lab/checks) ;; *) continue ;; esac
         for f in "$c"/*.jsonl; do
-            [ -e "$f" ] && { run=$f; set -f; return 0; }
+            if [ -e "$f" ]; then
+                run=$f
+                run_dir=$(cd "$c" 2>/dev/null && pwd -P) || run_dir=""
+                set -f
+                return 0
+            fi
         done
     done
     set -f
+    return 1
+}
+
+# True when resolved path $1 lies strictly under resolved directory $2.
+# Rejects empty $2 or "/" so a misconfigured TMPDIR=/ cannot exempt everything.
+is_under_resolved() {
+    [ -n "$2" ] || return 1
+    _r=$(cd "$2" 2>/dev/null && pwd -P) || return 1
+    [ -n "$_r" ] && [ "$_r" != / ] || return 1
+    case "$1" in "$_r"/*) return 0 ;; esac
+    return 1
+}
+
+# True when resolved path $1 lies strictly under <resolved $2>/<id>/scratch/.
+is_under_brain_scratch() {
+    [ -n "$2" ] || return 1
+    _r=$(cd "$2" 2>/dev/null && pwd -P) || return 1
+    [ -n "$_r" ] && [ "$_r" != / ] || return 1
+    case "$1" in
+        "$_r"/*)
+            _rel=${1#"$_r"/}
+            case "$_rel" in
+                */scratch/*)
+                    _head=${_rel%%/scratch/*}
+                    case "$_head" in
+                        "" | */*) return 1 ;;
+                        *) return 0 ;;
+                    esac
+                    ;;
+            esac
+            ;;
+    esac
+    return 1
+}
+
+# Whether resolved directory $1 lies strictly under an allowed scratch root
+# ($TMPDIR, /tmp, /private/tmp, Antigravity brain/*/scratch, or Orca
+# chat-scratch) and outside $CLAUDE_PROJECT_DIR.
+is_scratch_dir() {
+    _t=$1
+    [ -n "$_t" ] || return 1
+    if [ -n "${CLAUDE_PROJECT_DIR:-}" ]; then
+        _proj=$(cd "$CLAUDE_PROJECT_DIR" 2>/dev/null && pwd -P) || _proj=""
+        if [ -n "$_proj" ]; then
+            [ "$_t" = "$_proj" ] && return 1
+            [ "$_proj" = / ] && return 1
+            case "$_t" in "$_proj"/*) return 1 ;; esac
+            case "$_proj" in "$_t"/*) return 1 ;; esac
+        fi
+    fi
+    is_under_resolved "$_t" "${TMPDIR:-}" && return 0
+    is_under_resolved "$_t" /tmp && return 0
+    is_under_resolved "$_t" /private/tmp && return 0
+    if [ -n "${ANTIGRAVITY_APP_DATA_DIR:-}" ]; then
+        is_under_brain_scratch "$_t" "$ANTIGRAVITY_APP_DATA_DIR/brain" && return 0
+    fi
+    if [ -n "${HOME:-}" ]; then
+        is_under_brain_scratch "$_t" "$HOME/.gemini/antigravity-cli/brain" && return 0
+        is_under_brain_scratch "$_t" "$HOME/.gemini/antigravity/brain" && return 0
+        is_under_resolved "$_t" "$HOME/Library/Application Support/orca/chat-scratch" && return 0
+        is_under_resolved "$_t" "$HOME/.config/orca/chat-scratch" && return 0
+        is_under_resolved "$_t" "$HOME/.local/share/orca/chat-scratch" && return 0
+    fi
+    if [ -n "${XDG_CONFIG_HOME:-}" ]; then
+        is_under_resolved "$_t" "$XDG_CONFIG_HOME/orca/chat-scratch" && return 0
+    fi
+    if [ -n "${XDG_DATA_HOME:-}" ]; then
+        is_under_resolved "$_t" "$XDG_DATA_HOME/orca/chat-scratch" && return 0
+    fi
     return 1
 }
 
@@ -227,6 +307,9 @@ scan() {
                     IFS=
                     for e in $p; do
                         if holds_runs "$e"; then
+                            if [ "$verb" != "git rm" ] && is_scratch_dir "$d" && is_scratch_dir "$run_dir"; then
+                                continue
+                            fi
                             IFS=$old_ifs
                             echo "$verb $w"
                             break 3
