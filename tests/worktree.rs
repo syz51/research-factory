@@ -349,7 +349,11 @@ fn a_link_to_a_file_git_does_not_track_is_a_warning_until_it_is_committed() {
         "{}",
         lines[0]
     );
-    assert!(lines[0].contains("`../runs/r1.jsonl`"), "{}", lines[0]);
+    assert!(
+        lines[0].contains("`../runs/r1.jsonl`") && lines[0].contains("`git add -N <path>`"),
+        "{}",
+        lines[0]
+    );
     assert!(
         lines[1].starts_with("warn untracked-link docs/b.md:6")
             && lines[1].contains("`../more/`, a directory that git tracks nothing in"),
@@ -375,6 +379,31 @@ fn a_link_to_a_file_git_does_not_track_is_a_warning_until_it_is_committed() {
     git(top, ceiling, &["add", "-A"]);
     git(top, ceiling, &["commit", "-qm", "run"]);
     assert!(untracked(&lab(&m, &["archive", "check"])).is_empty());
+}
+
+#[test]
+fn linked_worktree_untracked_notes_linking_each_other_pass_new_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let ceiling = dir.path();
+    let (m, w) = setup(ceiling);
+    std::fs::set_permissions(m.join("private"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let lab = |d: &Path, args: &[&str]| run(LAB, d, ceiling, args);
+    // Clear the intentional broken links of `setup` so only the new notes remain.
+    write(&w, "docs/a.md", "# A\n");
+    write(&w, "docs/tracked.md", "# Tracked\n");
+    // Two uncommitted notes in the linked worktree that link each other pass
+    // `lab check --new-only` while still listing both warnings.
+    write(&w, "docs/n1.md", "# N1\n\n[n2](n2.md)\n");
+    write(&w, "docs/n2.md", "# N2\n\n[n1](n1.md)\n");
+    let out = lab(&w, &["check", "--new-only", "--only", "archive"]);
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(0), "{text}{}", stderr(&out));
+    assert!(
+        text.contains("docs/n1.md:3 warn lab:untracked-link:")
+            && text.contains("docs/n2.md:3 warn lab:untracked-link:")
+            && text.contains("`git add -N <path>`"),
+        "{text}"
+    );
 }
 
 #[test]

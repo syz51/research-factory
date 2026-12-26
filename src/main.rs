@@ -1024,7 +1024,14 @@ fn print_change(outcome: &change::Outcome, verbose: bool) -> bool {
     }
     let new = &c.new;
     if new.gated.is_empty() {
-        println!("The change adds no error or warning to the files it touches.");
+        println!(
+            "The change adds no {}error or warning to the files it touches.",
+            if new.untracked_link.is_empty() {
+                ""
+            } else {
+                "gated "
+            }
+        );
     } else {
         println!(
             "{} error(s) or warning(s) the change adds to the files it touches:",
@@ -1038,6 +1045,16 @@ fn print_change(outcome: &change::Outcome, verbose: bool) -> bool {
              set --note \"<why>\"` after this run, which accepts every finding of each check's \
              latest run."
         );
+    }
+    if !new.untracked_link.is_empty() {
+        println!(
+            "{} untracked-link warning(s) in untracked files (not gated; commit the files \
+             together or mark new files with `git add -N <path>`):",
+            new.untracked_link.len()
+        );
+        for n in &new.untracked_link {
+            println!("{}", line(n));
+        }
     }
     let apart = [
         ("accepted in the baseline", &new.accepted),

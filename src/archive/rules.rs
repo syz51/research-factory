@@ -845,7 +845,8 @@ fn link_problems(
                             let mut p = problem(
                                 "untracked-link",
                                 format!(
-                                    "links to `{}`, {what}; commit it with this change",
+                                    "links to `{}`, {what}; commit it with this change, or run \
+                                     `git add -N <path>` to mark a new file as part of the change",
                                     link.dest
                                 ),
                             );

@@ -366,8 +366,18 @@ pub fn merge_base(dir: &Path, branch: &str) -> Result<Option<String>, String> {
 
 /// The files below `dir`, relative to it, that differ from `base`: committed,
 /// staged or only in the work tree, and new files git does not ignore.
-pub fn changed_since(dir: &Path, base: &str) -> Result<BTreeSet<String>, String> {
-    let mut files = untracked(dir)?;
+pub struct Changed {
+    /// Every file that differs from `base`, including untracked ones.
+    pub all: BTreeSet<String>,
+    /// Files git neither tracks nor ignores.
+    pub untracked: BTreeSet<String>,
+}
+
+/// The files below `dir`, relative to it, that differ from `base`: committed,
+/// staged or only in the work tree, and new files git does not ignore.
+pub fn changed_since(dir: &Path, base: &str) -> Result<Changed, String> {
+    let untracked = untracked(dir)?;
+    let mut all = untracked.clone();
     let diff = git(
         dir,
         &[
@@ -381,8 +391,8 @@ pub fn changed_since(dir: &Path, base: &str) -> Result<BTreeSet<String>, String>
         ],
     )?
     .unwrap_or_default();
-    files.extend(diff.split('\0').filter(|p| !p.is_empty()).map(String::from));
-    Ok(files)
+    all.extend(diff.split('\0').filter(|p| !p.is_empty()).map(String::from));
+    Ok(Changed { all, untracked })
 }
 
 #[cfg(all(test, unix))]
