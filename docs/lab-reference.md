@@ -41,7 +41,7 @@ Check names must be unique. A check's program with a directory part, such as `sc
 
 ### `lab check [--only NAME] [--new-only] [--verbose]`
 
-Runs the configured checks, stores the findings under `<state_dir>/lab/checks/` with the git commit and whether the work tree was dirty, stores the `rf.measure/1` records of checkers run with `--measure` and each checker's version, prints each check's counts with the findings new and resolved relative to its baseline, and lists the errors that fail the gate.
+Runs the configured checks, stores the findings under `<state_dir>/lab/checks/` with the git commit and whether the work tree was dirty, stores the `rf.measure/1` records of checkers run with `--measure` and each checker's version, prints each check's counts with the findings new and resolved relative to its baseline, and lists the errors that fail the gate. Before running the checks, it validates every lesson file in `[lab] lessons_dir` with the same parser as `lab retro`, exiting `2` without storing a run if any lesson file is invalid.
 
 Exits `1` on:
 

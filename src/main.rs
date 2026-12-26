@@ -853,10 +853,12 @@ fn check(
     new_only: bool,
     verbose: bool,
 ) -> Result<ExitCode, String> {
+    let specs = check::select(project, only)?;
+    lessons::load(&project.lessons_dir())?;
     // The merge base's run for `--new-only` is made while the work tree's is.
     let (report, base) = std::thread::scope(|s| {
         let base = new_only.then(|| s.spawn(|| change::base(project, only)));
-        let report = check::run(project, only);
+        let report = check::run_selected(project, &specs);
         let base = base.map(|b| b.join().unwrap_or_else(|p| std::panic::resume_unwind(p)));
         (report, base)
     });
