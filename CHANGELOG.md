@@ -2,6 +2,14 @@
 
 Notable changes to `research-factory` (`lab`), in reverse chronological order.
 
+## 0.29.0 — 2026-12-29
+
+- `lab check` and `lab loop`: add `--no-store` for read-only verification (`#115`), bound each check with a timeout and process-group kill (`#102`), deduplicate identical dirty runs and skip past dirty runs in `repeats()` (`#116`), and persist loop signal state after each send while deduplicating open tasks in `board-notify` (`#103`).
+- `lab search` and `lab brief`: index every part text of a multi-part registry entry (`#101`), look up catalogue lines when `source.line` is omitted (`#98`), and detect `lab mcp` in workspace plugin `mcp_config.json` (`#106`).
+- `lab archive`: prevent `lab archive next` from latching stale high-water IDs (`#110`) and include `--accept <path> --note "<why>"` in the `lab archive done` hint (`#104`).
+- `skill` and guard hooks: support Antigravity `PreToolUse` payloads natively in `guard-check-runs.sh` (`#109`), allow `rm`/`unlink` of untracked check runs matching `origin` (`#105`), and name `papers registry attach` and `read --file` in `SKILL.md` (`#108`).
+- Docs, CI, and dependencies: document the `untracked-link` `git add -N` hint and `--new-only` behavior (`#107`), record the `rejected`-status decision in `docs/state-machines.md` (`#114`), stop Dependabot from bumping `dtolnay/rust-toolchain` MSRV tags (`#100`), bump `actions/checkout` to v7 (`#77`), upgrade `rusqlite` to 0.44.0 with an `SQLITE_OK` guard (`#112`), migrate `jiff` to 1.1.1 (`#113`), and bump `sha2` to 0.11.3 and `toml` to 1.2.3 (`#111`).
+
 ## 0.28.1 — 2026-12-27
 
 - `lab evaluate`: match configured checks by `(tool, rule)` before falling back to session rules (`#84`), and fix Rust 1.101 Clippy compatibility (`#85`).
