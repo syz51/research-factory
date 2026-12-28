@@ -1430,3 +1430,130 @@ esac
     assert!(stderr(&out).contains("board ls failed"), "{}", stderr(&out));
     assert_eq!(add_count(), 4);
 }
+
+#[test]
+fn dismissed_retro_rules_are_excluded_from_loop_and_brief() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    project(d);
+
+    // Add a second recurring uncovered rule alongside `agentprof:sleep-poll-loop`.
+    let mut findings = read(d, "agent/findings.jsonl");
+    for i in 0..3 {
+        findings += &format!(
+            "{{\"schema\":\"rf.finding/1\",\"tool\":\"agentprof\",\"rule\":\"other-noise\",\"severity\":\"warn\",\"subject\":\"claude:a{i}\",\"message\":\"m\"}}\n"
+        );
+    }
+    write(d, "agent/findings.jsonl", &findings);
+
+    let brief_before = stdout(&lab(d, &["brief"]));
+    assert!(
+        brief_before.contains("2 recurring finding rule(s) have no lesson"),
+        "{brief_before}"
+    );
+
+    // Dismiss one of the two rules: `lab brief` counts only the remaining one,
+    // and `lab loop` emits `uncovered-rules` for only the non-dismissed rule.
+    let dismiss = lab(
+        d,
+        &[
+            "retro",
+            "dismiss",
+            "agentprof:sleep-poll-loop",
+            "--note",
+            "harmless",
+        ],
+    );
+    assert_eq!(dismiss.status.code(), Some(0), "{}", stderr(&dismiss));
+
+    let brief_one = stdout(&lab(d, &["brief"]));
+    assert!(
+        brief_one.contains("1 recurring finding rule(s) have no lesson"),
+        "{brief_one}"
+    );
+
+    let out = lab(d, &["loop"]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let signals = sent(d);
+    let uncovered = signals
+        .iter()
+        .find(|s| s["id"] == "uncovered-rules")
+        .expect("uncovered-rules signal should be sent for non-dismissed rule");
+    let body = uncovered["body"].as_str().unwrap();
+    assert!(body.contains("agentprof:other-noise"), "{body}");
+    assert!(
+        !body.contains("agentprof:sleep-poll-loop"),
+        "dismissed rule must not appear in uncovered-rules:\n{body}"
+    );
+
+    // Dismiss the second rule as well: `lab brief` omits the maintenance line and
+    // `lab loop` no longer reports `uncovered-rules`.
+    let dismiss2 = lab(d, &["retro", "dismiss", "agentprof:other-noise"]);
+    assert_eq!(dismiss2.status.code(), Some(0), "{}", stderr(&dismiss2));
+
+    let brief_none = stdout(&lab(d, &["brief"]));
+    assert!(
+        !brief_none.contains("recurring finding rule(s) have no lesson"),
+        "{brief_none}"
+    );
+
+    let out2 = lab(d, &["loop"]);
+    assert_eq!(
+        out2.status.code(),
+        Some(0),
+        "{}{}",
+        stdout(&out2),
+        stderr(&out2)
+    );
+    let rec2 = last(d);
+    let ids2: Vec<&str> = rec2["signals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["id"].as_str().unwrap())
+        .collect();
+    assert!(
+        !ids2.contains(&"uncovered-rules"),
+        "uncovered-rules must clear once all recurring rules are dismissed: {ids2:?}"
+    );
+
+    // Dismissing the sole recurring rule before the first `lab loop` prevents
+    // `uncovered-rules` from ever being emitted.
+    let dir2 = tempfile::tempdir().unwrap();
+    let d2 = dir2.path();
+    project(d2);
+    let dismiss_sole = lab(d2, &["retro", "dismiss", "agentprof:sleep-poll-loop"]);
+    assert_eq!(
+        dismiss_sole.status.code(),
+        Some(0),
+        "{}",
+        stderr(&dismiss_sole)
+    );
+    let brief_d2 = stdout(&lab(d2, &["brief"]));
+    assert!(
+        !brief_d2.contains("recurring finding rule(s) have no lesson"),
+        "{brief_d2}"
+    );
+    let out_d2 = lab(d2, &["loop"]);
+    assert_eq!(
+        out_d2.status.code(),
+        Some(0),
+        "{}{}",
+        stdout(&out_d2),
+        stderr(&out_d2)
+    );
+    let ids_d2: Vec<String> = sent(d2)
+        .iter()
+        .map(|s| s["id"].as_str().unwrap().to_string())
+        .collect();
+    assert!(
+        !ids_d2.iter().any(|id| id == "uncovered-rules"),
+        "dismissed rule must not emit uncovered-rules on first loop: {ids_d2:?}"
+    );
+}
