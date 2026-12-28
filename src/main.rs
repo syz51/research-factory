@@ -472,7 +472,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 agent_sessions(&project, &agent).map(|s| retro::SessionGroups::new(&s))
             });
             let rec = retro::recurrences(&runs, &agent.findings, groups.as_ref());
-            let n = retro::candidates(&rec, &lessons, project.lab.recurrence).len();
+            let n = retro_candidates(&project, &rec, &lessons)?.len();
             for note in [&agent.note, &ungrouped].into_iter().flatten() {
                 eprintln!("lab: {note}");
             }
@@ -1345,6 +1345,20 @@ fn baseline(project: &Project, cmd: BaselineCommand) -> Result<ExitCode, String>
     Ok(ExitCode::SUCCESS)
 }
 
+/// Recurring rules without a lesson, excluding rules dismissed in
+/// `<state_dir>/lab/retro.json`.
+fn retro_candidates<'a>(
+    project: &Project,
+    rec: &'a std::collections::BTreeMap<retro::Key, retro::Recurrence>,
+    lessons: &[lessons::Lesson],
+) -> Result<Vec<(&'a retro::Key, &'a retro::Recurrence)>, String> {
+    let mut cands = retro::candidates(rec, lessons, project.lab.recurrence);
+    // A dismissed candidate does not return.
+    let decisions = search::learn::Decisions::load(project)?;
+    cands.retain(|((tool, rule), _)| !decisions.is_dismissed(tool, rule));
+    Ok(cands)
+}
+
 fn retro_cmd(
     project: &Project,
     path: Option<&Path>,
@@ -1370,10 +1384,7 @@ fn retro_cmd(
         println!("{note}");
     }
     let rec = retro::recurrences(&runs, &agent.findings, groups.as_ref());
-    let mut cands = retro::candidates(&rec, &lessons, project.lab.recurrence);
-    // A dismissed candidate does not return.
-    let decisions = search::learn::Decisions::load(project)?;
-    cands.retain(|((tool, rule), _)| !decisions.is_dismissed(tool, rule));
+    let cands = retro_candidates(project, &rec, &lessons)?;
     println!(
         "{} check run(s), {} agent finding(s), {} rule(s) seen; {} recurring rule(s) without a lesson (threshold: {} recurrences, each a distinct finding or the agent findings in one session group).",
         runs.len(),
@@ -1513,7 +1524,7 @@ fn analyse(project: &Project) -> Result<lesson_loop::Analysis, String> {
             .map_err(Clone::clone)
     });
     let rec = retro::recurrences(&evidence.runs, &evidence.agent.findings, groups.as_ref());
-    let candidates = retro::candidates(&rec, &lessons, project.lab.recurrence)
+    let candidates = retro_candidates(project, &rec, &lessons)?
         .into_iter()
         .map(|((tool, rule), r)| signals::Candidate {
             tool: tool.clone(),
