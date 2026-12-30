@@ -22,11 +22,12 @@ const MESSAGE_CHARS: usize = 8000;
 
 /// How a session's user messages are stored on disk.
 enum SessionSource {
-    /// A JSONL transcript file (`transcript.status == "present"`).
-    Transcript,
+    /// One or more JSONL transcript segment files (`transcript.status == "present"`),
+    /// ordered oldest-first.
+    Transcript { segments: Vec<PathBuf> },
     /// T3's `orchestration_v2_projection_turn_items` table in `statev2.sqlite`
     /// (`transcript.status == "turn-items"`), keyed by `t3_thread_id`.
-    TurnItems { thread_id: String },
+    TurnItems { file: PathBuf, thread_id: String },
 }
 
 /// A session of the `sessions` scope.
@@ -35,7 +36,6 @@ pub struct SessionDoc {
     start: Option<String>,
     /// The transcript path as the session list gives it.
     listed: String,
-    file: PathBuf,
     source: SessionSource,
 }
 
@@ -44,6 +44,33 @@ pub struct SessionDoc {
 fn full_transcript_path(path: &Path) -> Option<PathBuf> {
     (path.file_name().and_then(|n| n.to_str()) == Some("transcript.jsonl"))
         .then(|| path.with_file_name("transcript_full.jsonl"))
+}
+
+fn transcript_segment_stamp(path: &Path) -> Option<String> {
+    let mut stamp = file_stamp(path)?;
+    if let Some(full) = full_transcript_path(path)
+        && let Some(full_stamp) = file_stamp(&full)
+    {
+        stamp.push_str(":full=");
+        stamp.push_str(&full_stamp);
+    }
+    Some(stamp)
+}
+
+/// Combined cache stamp over ordered transcript segments. Returns `None` only
+/// when none of the segment files can be read.
+fn transcript_segments_stamp(segments: &[PathBuf]) -> Option<String> {
+    let mut any_present = false;
+    let mut stamps = Vec::with_capacity(segments.len());
+    for seg in segments {
+        if let Some(st) = transcript_segment_stamp(seg) {
+            any_present = true;
+            stamps.push(st);
+        } else {
+            stamps.push("missing".into());
+        }
+    }
+    any_present.then(|| stamps.join("|"))
 }
 
 pub fn list_sessions(ctx: &Context, resolver: &mut Resolver) -> Result<Listing, String> {
@@ -72,44 +99,63 @@ pub fn list_sessions(ctx: &Context, resolver: &mut Resolver) -> Result<Listing, 
         if s("/role").as_deref() == Some("subagent") {
             continue;
         }
-        let kind = match s("/transcript/status").as_deref() {
-            Some("present") => SessionSource::Transcript,
+        let (Some(source_name), Some(id)) = (s("/source"), s("/id")) else {
+            continue;
+        };
+        let (listed, stamp, source) = match s("/transcript/status").as_deref() {
+            Some("present") => {
+                let raw_segments: Vec<String> = v
+                    .pointer("/transcript/segments")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .filter(|p| !p.is_empty())
+                            .map(String::from)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let Some(listed) = s("/transcript/path")
+                    .filter(|p| !p.is_empty())
+                    .or_else(|| raw_segments.last().cloned())
+                else {
+                    continue;
+                };
+                let segments: Vec<PathBuf> = if raw_segments.is_empty() {
+                    vec![crate::config::expand_home(&listed)]
+                } else {
+                    raw_segments
+                        .iter()
+                        .map(|p| crate::config::expand_home(p))
+                        .collect()
+                };
+                let Some(stamp) = transcript_segments_stamp(&segments) else {
+                    continue;
+                };
+                (listed, stamp, SessionSource::Transcript { segments })
+            }
             Some("turn-items") => {
                 let Some(thread_id) = s("/t3_thread_id").filter(|t| !t.is_empty()) else {
                     continue;
                 };
-                SessionSource::TurnItems { thread_id }
-            }
-            _ => continue,
-        };
-        let (Some(source), Some(id), Some(listed)) =
-            (s("/source"), s("/id"), s("/transcript/path"))
-        else {
-            continue;
-        };
-        let key = format!("session:{source}:{id}");
-        let file = crate::config::expand_home(&listed);
-        let Some(mut stamp) = file_stamp(&file) else {
-            continue;
-        };
-        match &kind {
-            SessionSource::Transcript => {
-                if let Some(full) = full_transcript_path(&file)
-                    && let Some(full_stamp) = file_stamp(&full)
-                {
-                    stamp.push_str(":full=");
-                    stamp.push_str(&full_stamp);
-                }
-            }
-            SessionSource::TurnItems { .. } => {
+                let Some(listed) = s("/transcript/path").filter(|p| !p.is_empty()) else {
+                    continue;
+                };
+                let file = crate::config::expand_home(&listed);
+                let Some(mut stamp) = file_stamp(&file) else {
+                    continue;
+                };
                 let mut wal = file.as_os_str().to_os_string();
                 wal.push("-wal");
                 if let Some(wal_stamp) = file_stamp(Path::new(&wal)) {
                     stamp.push_str(":wal=");
                     stamp.push_str(&wal_stamp);
                 }
+                (listed, stamp, SessionSource::TurnItems { file, thread_id })
             }
-        }
+            _ => continue,
+        };
+        let key = format!("session:{source_name}:{id}");
         if !seen.insert(key.clone()) {
             continue;
         }
@@ -121,8 +167,7 @@ pub fn list_sessions(ctx: &Context, resolver: &mut Resolver) -> Result<Listing, 
                 title: s("/title"),
                 start: s("/start"),
                 listed,
-                file,
-                source: kind,
+                source,
             })),
         });
     }
@@ -374,10 +419,39 @@ fn full_content_from_lines(v: &Value, line_index: usize, full_lines: &[String]) 
     None
 }
 
+/// Extracts plain text from an ACP `session/prompt` `params.prompt` value
+/// (either a string or an array of text content blocks / strings).
+fn acp_prompt_text(prompt: &Value) -> Option<String> {
+    match prompt {
+        Value::String(s) => Some(s.clone()),
+        Value::Array(items) => {
+            let mut parts = Vec::new();
+            for item in items {
+                if let Some(s) = item.as_str() {
+                    if !s.is_empty() {
+                        parts.push(s);
+                    }
+                    continue;
+                }
+                let ty = item.get("type").and_then(Value::as_str);
+                if matches!(ty, None | Some("text"))
+                    && let Some(t) = item.get("text").and_then(Value::as_str)
+                    && !t.is_empty()
+                {
+                    parts.push(t);
+                }
+            }
+            (!parts.is_empty()).then(|| parts.join("\n"))
+        }
+        _ => None,
+    }
+}
+
 /// The text a person typed in one transcript record, if it holds any:
 /// Claude Code `user` records that are not meta or sidechain, Codex
-/// `response_item` user messages, and Antigravity `USER_INPUT`
-/// (`USER_EXPLICIT`) records. Tool results and injected context are not.
+/// `response_item` user messages, Antigravity `USER_INPUT` (`USER_EXPLICIT`)
+/// records, and headless Antigravity ACP client `session/prompt` records.
+/// Tool results and injected context are not.
 #[cfg(test)]
 fn user_text(v: &Value) -> Option<String> {
     user_text_with_full(v, None)
@@ -413,6 +487,12 @@ fn user_text_with_full(v: &Value, full_override: Option<&str>) -> Option<String>
             let content = full_override.or_else(|| v.get("content").and_then(Value::as_str))?;
             clean_antigravity_text(content)
         }
+        _ if v.get("dir").and_then(Value::as_str) == Some("client")
+            && v.pointer("/payload/method").and_then(Value::as_str) == Some("session/prompt") =>
+        {
+            let prompt = acp_prompt_text(v.pointer("/payload/params/prompt")?)?;
+            clean_antigravity_text(&prompt)
+        }
         _ => None,
     }
 }
@@ -432,6 +512,8 @@ const LEFT_OUT: &[(&str, &[&str])] = &[
             "Work board task",
             "# Worker\n",
             "# Worker\r\n",
+            "# Judge\n",
+            "# Judge\r\n",
             "[T3 Code: scheduled task ",
             "[T3 Code: the agent in T3 thread ",
             "[T3 Code: this message came through T3 Code's tools",
@@ -552,8 +634,8 @@ fn open_sqlite_ro(path: &Path) -> Result<Option<Connection>, String> {
 
 /// Loads user messages for a rotated Antigravity session from T3's
 /// `orchestration_v2_projection_turn_items` table (`type = 'user_message'`).
-fn load_turn_items(s: &SessionDoc, thread_id: &str) -> Result<Option<Loaded>, String> {
-    let Some(conn) = open_sqlite_ro(&s.file)? else {
+fn load_turn_items(s: &SessionDoc, file: &Path, thread_id: &str) -> Result<Option<Loaded>, String> {
+    let Some(conn) = open_sqlite_ro(file)? else {
         return Ok(None);
     };
     let has_table: bool = conn
@@ -562,7 +644,7 @@ fn load_turn_items(s: &SessionDoc, thread_id: &str) -> Result<Option<Loaded>, St
             [],
             |r| r.get(0),
         )
-        .map_err(|e| format!("{}: {e}", s.file.display()))?;
+        .map_err(|e| format!("{}: {e}", file.display()))?;
     if !has_table {
         return Ok(None);
     }
@@ -573,17 +655,17 @@ fn load_turn_items(s: &SessionDoc, thread_id: &str) -> Result<Option<Loaded>, St
              WHERE thread_id = ?1 AND type = 'user_message' \
              ORDER BY ordinal",
         )
-        .map_err(|e| format!("{}: {e}", s.file.display()))?;
+        .map_err(|e| format!("{}: {e}", file.display()))?;
     let rows = stmt
         .query_map([thread_id], |r| {
             Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
         })
-        .map_err(|e| format!("{}: {e}", s.file.display()))?;
+        .map_err(|e| format!("{}: {e}", file.display()))?;
     let (date, heading) = session_heading(s);
     let mut dropped: BTreeMap<&str, usize> = BTreeMap::new();
     let mut units = Vec::new();
     for row in rows {
-        let (ordinal, payload_json) = row.map_err(|e| format!("{}: {e}", s.file.display()))?;
+        let (ordinal, payload_json) = row.map_err(|e| format!("{}: {e}", file.display()))?;
         let Ok(payload) = serde_json::from_str::<Value>(&payload_json) else {
             continue;
         };
@@ -626,61 +708,76 @@ fn load_turn_items(s: &SessionDoc, thread_id: &str) -> Result<Option<Loaded>, St
     )))
 }
 
-/// One unit per message the student typed, at its transcript line (or turn-item
-/// ordinal for rotated T3 sessions). The messages left out are counted by rule
-/// in the row's `info.left_out`.
+/// One unit per message the student typed, at its cumulative 1-based transcript
+/// line across ordered segments (or turn-item ordinal for rotated T3 sessions).
+/// The messages left out are counted by rule in the row's `info.left_out`.
 pub fn load_session(s: &SessionDoc) -> Result<Option<Loaded>, String> {
-    if let SessionSource::TurnItems { thread_id } = &s.source {
-        return load_turn_items(s, thread_id);
-    }
-    let bytes = match std::fs::read(&s.file) {
-        Ok(b) => b,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(format!("{}: {e}", s.file.display())),
+    let segments = match &s.source {
+        SessionSource::TurnItems { file, thread_id } => {
+            return load_turn_items(s, file, thread_id);
+        }
+        SessionSource::Transcript { segments } => segments,
     };
-    let text = String::from_utf8_lossy(&bytes);
     let (date, heading) = session_heading(s);
     let mut dropped: BTreeMap<&str, usize> = BTreeMap::new();
-    // Lazily read sibling `transcript_full.jsonl` only when a record truncates `content`.
-    let mut full_lines: Option<Option<Vec<String>>> = None;
     let mut units = Vec::new();
-    for (i, line) in text.lines().enumerate() {
-        let Ok(v) = serde_json::from_str::<Value>(line) else {
-            continue;
+    let mut any_read = false;
+    let mut line_offset = 0usize;
+    for seg in segments {
+        let bytes = match std::fs::read(seg) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(format!("{}: {e}", seg.display())),
         };
-        let full_override = if v.get("type").and_then(Value::as_str) == Some("USER_INPUT")
-            && v.get("source").and_then(Value::as_str) == Some("USER_EXPLICIT")
-            && truncates_content(&v)
-        {
-            let loaded_full = full_lines.get_or_insert_with(|| {
-                let path = full_transcript_path(&s.file)?;
-                let raw = std::fs::read(path).ok()?;
-                Some(
-                    String::from_utf8_lossy(&raw)
-                        .lines()
-                        .map(String::from)
-                        .collect(),
-                )
+        any_read = true;
+        let text = String::from_utf8_lossy(&bytes);
+        // Lazily read sibling `transcript_full.jsonl` only when a record truncates `content`.
+        let mut full_lines: Option<Option<Vec<String>>> = None;
+        let mut seg_lines = 0usize;
+        for (i, line) in text.lines().enumerate() {
+            seg_lines = i + 1;
+            let Ok(v) = serde_json::from_str::<Value>(line) else {
+                continue;
+            };
+            let full_override = if v.get("type").and_then(Value::as_str) == Some("USER_INPUT")
+                && v.get("source").and_then(Value::as_str) == Some("USER_EXPLICIT")
+                && truncates_content(&v)
+            {
+                let loaded_full = full_lines.get_or_insert_with(|| {
+                    let path = full_transcript_path(seg)?;
+                    let raw = std::fs::read(path).ok()?;
+                    Some(
+                        String::from_utf8_lossy(&raw)
+                            .lines()
+                            .map(String::from)
+                            .collect(),
+                    )
+                });
+                loaded_full
+                    .as_deref()
+                    .and_then(|lines| full_content_from_lines(&v, i, lines))
+            } else {
+                None
+            };
+            let Some(body) = user_text_with_full(&v, full_override.as_deref()) else {
+                continue;
+            };
+            if let Some(rule) = left_out(&body) {
+                *dropped.entry(rule).or_default() += 1;
+                continue;
+            }
+            let line_no = line_offset + i + 1;
+            units.push(Unit {
+                start: line_no,
+                end: line_no,
+                heading: heading.clone(),
+                body,
             });
-            loaded_full
-                .as_deref()
-                .and_then(|lines| full_content_from_lines(&v, i, lines))
-        } else {
-            None
-        };
-        let Some(body) = user_text_with_full(&v, full_override.as_deref()) else {
-            continue;
-        };
-        if let Some(rule) = left_out(&body) {
-            *dropped.entry(rule).or_default() += 1;
-            continue;
         }
-        units.push(Unit {
-            start: i + 1,
-            end: i + 1,
-            heading: heading.clone(),
-            body,
-        });
+        line_offset += seg_lines;
+    }
+    if !any_read {
+        return Ok(None);
     }
     Ok(Some(finish_loaded_session(
         s,
@@ -1046,8 +1143,9 @@ mod tests {
             title: Some("EDGAR audit".into()),
             start: Some("2026-12-20T09:00:00Z".into()),
             listed: compact.to_string_lossy().into_owned(),
-            file: compact,
-            source: SessionSource::Transcript,
+            source: SessionSource::Transcript {
+                segments: vec![compact],
+            },
         };
         let loaded = load_session(&doc).unwrap().unwrap();
         let seen: Vec<(usize, &str)> = loaded
@@ -1147,8 +1245,8 @@ mod tests {
             title: Some("FinQA thread".into()),
             start: Some("2026-12-01T10:00:00Z".into()),
             listed: "~/.t3/userdata/statev2.sqlite".into(),
-            file: db,
             source: SessionSource::TurnItems {
+                file: db,
                 thread_id: "t-1".into(),
             },
         };
@@ -1197,6 +1295,18 @@ mod tests {
             Some("brief")
         );
         assert_eq!(
+            left_out("# Worker\r\n\r\nYou do one assigned task in your own worktree."),
+            Some("brief")
+        );
+        assert_eq!(
+            left_out("# Judge\n\nYou review one task pull request."),
+            Some("brief")
+        );
+        assert_eq!(
+            left_out("# Judge\r\n\r\nYou review one task pull request."),
+            Some("brief")
+        );
+        assert_eq!(
             left_out(
                 "Pull request #350 (https://github.com/o/r/pull/350) was merged into main by u as abc, so T3 Code stopped watching it."
             ),
@@ -1204,6 +1314,448 @@ mod tests {
         );
         assert_eq!(left_out("yes please"), Some("short"));
         assert_eq!(left_out("Why does HiREC win?"), None);
+    }
+
+    #[test]
+    fn reads_headless_acp_session_prompts_and_filters_briefs() {
+        // String prompt, text-block array prompt, T3/USER_REQUEST unwrapping,
+        // and ignoring non-client or non-prompt ACP JSON-RPC records.
+        assert_eq!(
+            user_text(&json!({
+                "at": "2026-12-27T01:00:01Z",
+                "dir": "client",
+                "payload": {
+                    "id": 2,
+                    "jsonrpc": "2.0",
+                    "method": "session/prompt",
+                    "params": {
+                        "prompt": "Compare BM25 and dense retrieval on FinQA.",
+                        "sessionId": "s-acp"
+                    }
+                }
+            }))
+            .as_deref(),
+            Some("Compare BM25 and dense retrieval on FinQA.")
+        );
+        assert_eq!(
+            user_text(&json!({
+                "at": "2026-12-27T01:00:02Z",
+                "dir": "client",
+                "payload": {
+                    "id": 3,
+                    "jsonrpc": "2.0",
+                    "method": "session/prompt",
+                    "params": {
+                        "prompt": [
+                            {"type": "text", "text": "Audit the EDINET table parser."},
+                            {"type": "image", "data": "base64..."},
+                            {"text": "Focus on restated footnotes."}
+                        ],
+                        "sessionId": "s-acp"
+                    }
+                }
+            }))
+            .as_deref(),
+            Some("Audit the EDINET table parser.\nFocus on restated footnotes.")
+        );
+        assert_eq!(
+            user_text(&json!({
+                "dir": "client",
+                "payload": {
+                    "jsonrpc": "2.0",
+                    "method": "session/prompt",
+                    "params": {
+                        "prompt": [
+                            {"type": "text", "text": "<USER_REQUEST>\n<t3_code_instructions>rules</t3_code_instructions>\n\n<user_request>\nCheck the EDGAR restatement table.\n</user_request>\n</USER_REQUEST>"}
+                        ]
+                    }
+                }
+            }))
+            .as_deref(),
+            Some("Check the EDGAR restatement table.")
+        );
+        assert!(
+            user_text(&json!({
+                "dir": "client",
+                "payload": {
+                    "jsonrpc": "2.0",
+                    "method": "session/prompt",
+                    "params": {"prompt": [{"type": "image", "data": "base64..."}]}
+                }
+            }))
+            .is_none()
+        );
+        assert!(
+            user_text(&json!({
+                "dir": "agent",
+                "payload": {
+                    "jsonrpc": "2.0",
+                    "method": "session/prompt",
+                    "params": {"prompt": "Agent echo must not index."}
+                }
+            }))
+            .is_none()
+        );
+        assert!(
+            user_text(&json!({
+                "dir": "client",
+                "payload": {
+                    "jsonrpc": "2.0",
+                    "method": "session/new",
+                    "params": {"cwd": "/tmp/demo"}
+                }
+            }))
+            .is_none()
+        );
+
+        // End-to-end single-segment ACP transcript: indexes string and array
+        // prompts and counts # Worker / # Judge briefs under left_out.brief.
+        let dir = tempfile::tempdir().unwrap();
+        let acp = dir.path().join("run-1.jsonl");
+        std::fs::write(
+            &acp,
+            [
+                json!({
+                    "dir": "client",
+                    "payload": {"id": 1, "jsonrpc": "2.0", "method": "session/new", "params": {"cwd": "/tmp/demo"}}
+                })
+                .to_string(),
+                json!({
+                    "dir": "client",
+                    "payload": {
+                        "id": 2,
+                        "jsonrpc": "2.0",
+                        "method": "session/prompt",
+                        "params": {"prompt": "# Worker\n\nYou do one assigned task in your own worktree."}
+                    }
+                })
+                .to_string(),
+                json!({
+                    "dir": "client",
+                    "payload": {
+                        "id": 3,
+                        "jsonrpc": "2.0",
+                        "method": "session/prompt",
+                        "params": {"prompt": [{"type": "text", "text": "# Judge\r\n\r\nReview the pull request diff."}]}
+                    }
+                })
+                .to_string(),
+                json!({
+                    "dir": "client",
+                    "payload": {
+                        "id": 4,
+                        "jsonrpc": "2.0",
+                        "method": "session/prompt",
+                        "params": {"prompt": "Explain the bitemporal recall drop."}
+                    }
+                })
+                .to_string(),
+                json!({
+                    "dir": "agent",
+                    "payload": {
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {"update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Model output"}}}
+                    }
+                })
+                .to_string(),
+                json!({
+                    "dir": "client",
+                    "payload": {
+                        "id": 5,
+                        "jsonrpc": "2.0",
+                        "method": "session/prompt",
+                        "params": {"prompt": [
+                            {"type": "text", "text": "Now compare against the BM25 baseline."},
+                            {"type": "image", "data": "ignored"},
+                            {"type": "text", "text": "Include table 3 numbers."}
+                        ]}
+                    }
+                })
+                .to_string(),
+            ]
+            .join("\n"),
+        )
+        .unwrap();
+
+        let doc = SessionDoc {
+            title: Some("ACP audit".into()),
+            start: Some("2026-12-27T01:00:00Z".into()),
+            listed: acp.to_string_lossy().into_owned(),
+            source: SessionSource::Transcript {
+                segments: vec![acp],
+            },
+        };
+        let loaded = load_session(&doc).unwrap().unwrap();
+        let seen: Vec<(usize, &str)> = loaded
+            .units
+            .iter()
+            .map(|u| (u.start, u.body.as_str()))
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                (4, "Explain the bitemporal recall drop."),
+                (
+                    6,
+                    "Now compare against the BM25 baseline.\nInclude table 3 numbers."
+                ),
+            ]
+        );
+        assert_eq!(loaded.row.info, Some(json!({"left_out": {"brief": 2}})));
+    }
+
+    #[test]
+    fn multi_segment_acp_and_codex_sessions_index_all_segments_in_order_with_combined_stamps() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(
+            root.join("research.toml"),
+            "[project]\nname = \"demo\"\n\n[lab]\nagent_sessions = \"sessions.jsonl\"\n\n[lab.archive]\nlinks = []\n",
+        )
+        .unwrap();
+
+        let acp_seg1 = root.join("run-acp-1.jsonl");
+        let acp_seg2 = root.join("run-acp-2.jsonl");
+        std::fs::write(
+            &acp_seg1,
+            [
+                json!({
+                    "dir": "client",
+                    "payload": {
+                        "id": 1,
+                        "jsonrpc": "2.0",
+                        "method": "session/prompt",
+                        "params": {"prompt": "# Worker\n\nAutomated worker brief."}
+                    }
+                })
+                .to_string(),
+                json!({
+                    "dir": "client",
+                    "payload": {
+                        "id": 2,
+                        "jsonrpc": "2.0",
+                        "method": "session/prompt",
+                        "params": {"prompt": "First ACP segment question about HiREC."}
+                    }
+                })
+                .to_string(),
+            ]
+            .join("\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            &acp_seg2,
+            [
+                json!({
+                    "dir": "client",
+                    "payload": {
+                        "id": 1,
+                        "jsonrpc": "2.0",
+                        "method": "session/load",
+                        "params": {"sessionId": "acp-multi"}
+                    }
+                })
+                .to_string(),
+                json!({
+                    "dir": "client",
+                    "payload": {
+                        "id": 2,
+                        "jsonrpc": "2.0",
+                        "method": "session/prompt",
+                        "params": {"prompt": [{"type": "text", "text": "Second ACP segment follow-up on ablations."}]}
+                    }
+                })
+                .to_string(),
+            ]
+            .join("\n"),
+        )
+        .unwrap();
+
+        let codex_seg1 = root.join("rollout-codex-1.jsonl");
+        let codex_seg2 = root.join("rollout-codex-2.jsonl");
+        std::fs::write(
+            &codex_seg1,
+            [
+                json!({
+                    "type": "response_item",
+                    "payload": {
+                        "type": "message",
+                        "role": "user",
+                        "content": [{"type": "input_text", "text": "First Codex rollout question on EDINET."}]
+                    }
+                })
+                .to_string(),
+                json!({
+                    "type": "response_item",
+                    "payload": {
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": "Ignored assistant reply."}]
+                    }
+                })
+                .to_string(),
+            ]
+            .join("\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            &codex_seg2,
+            json!({
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "Resumed Codex rollout follow-up on filings."}]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        std::fs::write(
+            root.join("sessions.jsonl"),
+            [
+                json!({
+                    "source": "antigravity",
+                    "id": "acp-multi",
+                    "title": "Resumed ACP session",
+                    "start": "2026-12-27T01:00:00Z",
+                    "transcript": {
+                        "status": "present",
+                        "path": acp_seg2.to_string_lossy(),
+                        "segments": [
+                            acp_seg1.to_string_lossy(),
+                            acp_seg2.to_string_lossy()
+                        ]
+                    }
+                })
+                .to_string(),
+                json!({
+                    "source": "codex",
+                    "id": "codex-multi",
+                    "title": "Resumed Codex session",
+                    "start": "2026-12-28T02:00:00Z",
+                    "transcript": {
+                        "status": "present",
+                        "path": codex_seg2.to_string_lossy(),
+                        "segments": [
+                            codex_seg1.to_string_lossy(),
+                            codex_seg2.to_string_lossy()
+                        ]
+                    }
+                })
+                .to_string(),
+            ]
+            .join("\n"),
+        )
+        .unwrap();
+
+        let project = crate::config::Project::discover(root, None).unwrap();
+        let ctx = Context::new(&project, vec![Scope::Sessions]).unwrap();
+        let listing = list_sessions(&ctx, &mut Resolver::new(root).unwrap()).unwrap();
+        assert_eq!(listing.docs.len(), 2);
+
+        let acp_doc = listing
+            .docs
+            .iter()
+            .find(|d| d.key == "session:antigravity:acp-multi")
+            .unwrap();
+        let acp_stamp_before = acp_doc.stamp.clone();
+        assert_eq!(
+            acp_stamp_before,
+            format!(
+                "{}|{}",
+                file_stamp(&acp_seg1).unwrap(),
+                file_stamp(&acp_seg2).unwrap()
+            )
+        );
+        let What::Session(acp_session) = &acp_doc.what else {
+            panic!("expected session doc");
+        };
+        let acp_loaded = load_session(acp_session).unwrap().unwrap();
+        let acp_seen: Vec<(usize, &str)> = acp_loaded
+            .units
+            .iter()
+            .map(|u| (u.start, u.body.as_str()))
+            .collect();
+        assert_eq!(
+            acp_seen,
+            [
+                (2, "First ACP segment question about HiREC."),
+                (4, "Second ACP segment follow-up on ablations."),
+            ]
+        );
+        assert_eq!(acp_loaded.row.info, Some(json!({"left_out": {"brief": 1}})));
+
+        let codex_doc = listing
+            .docs
+            .iter()
+            .find(|d| d.key == "session:codex:codex-multi")
+            .unwrap();
+        let codex_stamp_before = codex_doc.stamp.clone();
+        assert_eq!(
+            codex_stamp_before,
+            format!(
+                "{}|{}",
+                file_stamp(&codex_seg1).unwrap(),
+                file_stamp(&codex_seg2).unwrap()
+            )
+        );
+        let What::Session(codex_session) = &codex_doc.what else {
+            panic!("expected session doc");
+        };
+        let codex_loaded = load_session(codex_session).unwrap().unwrap();
+        let codex_seen: Vec<(usize, &str)> = codex_loaded
+            .units
+            .iter()
+            .map(|u| (u.start, u.body.as_str()))
+            .collect();
+        assert_eq!(
+            codex_seen,
+            [
+                (1, "First Codex rollout question on EDINET."),
+                (3, "Resumed Codex rollout follow-up on filings."),
+            ]
+        );
+
+        // Editing an earlier segment invalidates the combined stamp even when
+        // transcript.path (the newest segment) is unchanged.
+        std::fs::write(
+            &acp_seg1,
+            [
+                json!({
+                    "dir": "client",
+                    "payload": {
+                        "id": 1,
+                        "jsonrpc": "2.0",
+                        "method": "session/prompt",
+                        "params": {"prompt": "Updated earlier ACP segment prompt."}
+                    }
+                })
+                .to_string(),
+                json!({
+                    "dir": "client",
+                    "payload": {
+                        "id": 2,
+                        "jsonrpc": "2.0",
+                        "method": "session/prompt",
+                        "params": {"prompt": "Second prompt in earlier ACP segment."}
+                    }
+                })
+                .to_string(),
+            ]
+            .join("\n"),
+        )
+        .unwrap();
+        let listing_after = list_sessions(&ctx, &mut Resolver::new(root).unwrap()).unwrap();
+        let acp_stamp_after = &listing_after
+            .docs
+            .iter()
+            .find(|d| d.key == "session:antigravity:acp-multi")
+            .unwrap()
+            .stamp;
+        assert_ne!(acp_stamp_after, &acp_stamp_before);
     }
 
     #[test]
