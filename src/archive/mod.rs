@@ -365,9 +365,76 @@ pub fn write_atomically(path: &Path, bytes: &[u8]) -> Result<(), String> {
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let tmp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
-    std::fs::write(&tmp, bytes).map_err(|e| format!("{}: {e}", tmp.display()))?;
-    std::fs::rename(&tmp, path).map_err(|e| format!("{}: {e}", path.display()))
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = dir.join(format!(".{name}.{}.{seq}.tmp", std::process::id()));
+    if let Err(e) = std::fs::write(&tmp, bytes) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("{}: {e}", tmp.display()));
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("{}: {e}", path.display()));
+    }
+    Ok(())
+}
+
+/// Acquires an exclusive advisory lock on `path`, waiting up to `timeout`.
+/// Fails with a message naming `path` if the lock stays held past `timeout`.
+pub(crate) fn acquire_lock(
+    path: &Path,
+    timeout: std::time::Duration,
+) -> Result<std::fs::File, String> {
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                if std::time::Instant::now() >= deadline {
+                    return Err(format!(
+                        "timed out waiting for lock {} after {}s",
+                        path.display(),
+                        timeout.as_secs()
+                    ));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(std::fs::TryLockError::Error(e)) => {
+                return Err(format!("{}: {e}", path.display()));
+            }
+        }
+    }
+}
+
+/// Checks front matter and writes index files when `write_indexes = true`, or
+/// reports invalid front matter when `write_indexes = false`. Shared by both
+/// `lab archive update` and `lab archive done`.
+pub(crate) fn refresh_indexes(spec: &Spec, records: &[Record]) -> Result<bool, String> {
+    if spec.cfg.write_indexes {
+        return write_indexes(spec, records);
+    }
+    let invalid: Vec<Problem> = records.iter().filter_map(invalid_problem).collect();
+    for p in &invalid {
+        println!("{}", p.text());
+        println!("  fix: correct the front matter at the line shown");
+    }
+    if invalid.is_empty() {
+        println!(
+            "indexes: none written (`write_indexes = false`); print one with \
+             `lab archive index --print <name>`"
+        );
+    }
+    Ok(invalid.is_empty())
 }
 
 /// `Ok(None)` when the file does not exist.
@@ -596,13 +663,9 @@ pub fn update(project: &Project) -> Result<ExitCode, String> {
     let mut found = spec.walk(&[&spec.sealed])?;
     let sealed = found.pop().unwrap_or_default();
     let records = spec.records(&found, &mut Texts::new())?;
-    if spec.cfg.write_indexes {
-        if !write_indexes(&spec, &records)? {
-            println!("Nothing sealed: the index step failed.");
-            return Ok(ExitCode::from(1));
-        }
-    } else {
-        println!("No index file written (`write_indexes = false`).");
+    if !refresh_indexes(&spec, &records)? {
+        println!("Nothing sealed: the index step failed.");
+        return Ok(ExitCode::from(1));
     }
     if spec.cfg.seal == SealMode::Git {
         return git_seal(&spec, false);
@@ -946,5 +1009,39 @@ mod tests {
         assert_eq!(without_id("H158 -- Moved", Some("H158")), "H158 -- Moved");
         assert_eq!(without_id("H1:Scope", Some("H1")), "H1:Scope");
         assert_eq!(without_id("Initial topic", None), "Initial topic");
+    }
+
+    #[test]
+    fn update_refuses_invalid_front_matter_when_write_indexes_is_false() {
+        for seal in ["git", "manifest"] {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::create_dir_all(dir.path().join("docs")).unwrap();
+            std::fs::write(
+                dir.path().join("research.toml"),
+                format!(
+                    "[lab.archive]\nmodel = 2\nseal = \"{seal}\"\nwrite_indexes = false\n\
+                     sealed = [\"docs/*.md\"]\n\
+                     [[lab.archive.index]]\nname = \"notes\"\ntitle = \"Notes\"\ninclude = [\"docs/*.md\"]\n\
+                     output = \"docs/INDEX.md\"\n"
+                ),
+            )
+            .unwrap();
+            std::fs::write(
+                dir.path().join("docs/bad.md"),
+                "---\nid: N1\nstatus: not-a-valid-status\n---\nbody\n",
+            )
+            .unwrap();
+            let project = crate::config::Project::discover(dir.path(), None).unwrap();
+            let code = super::update(&project).unwrap();
+            assert_eq!(
+                code,
+                std::process::ExitCode::from(1),
+                "seal={seal} must reject invalid front matter"
+            );
+            assert!(
+                !dir.path().join(".research/lab/archive-seal.json").exists(),
+                "manifest seal must not write a seal on invalid front matter"
+            );
+        }
     }
 }

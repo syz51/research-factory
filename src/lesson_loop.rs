@@ -124,18 +124,24 @@ fn open_log(dir: &Path) -> Result<std::fs::File, String> {
         .map_err(|e| format!("{}: {e}", path.display()))
 }
 
+fn rotate_and_open_log(dir: &Path) -> Result<std::fs::File, String> {
+    let _guard =
+        crate::archive::acquire_lock(&dir.join("log.lock"), std::time::Duration::from_secs(30))?;
+    let path = dir.join("loop.log");
+    if std::fs::metadata(&path).is_ok_and(|m| m.len() > LOG_ROTATE_BYTES) {
+        let old = dir.join("loop.log.1");
+        std::fs::rename(&path, &old).map_err(|e| format!("{}: {e}", old.display()))?;
+    }
+    open_log(dir)
+}
+
 /// Starts `lab` again with the same arguments minus `--background`, detached
 /// in its own process group with its output appended to `loop.log`, and
 /// returns without waiting for it.
 pub fn background(project: &Project) -> Result<ExitCode, String> {
     let dir = project.loop_dir();
     create_dir(&dir)?;
-    let path = dir.join("loop.log");
-    if std::fs::metadata(&path).is_ok_and(|m| m.len() > LOG_ROTATE_BYTES) {
-        let old = dir.join("loop.log.1");
-        std::fs::rename(&path, &old).map_err(|e| format!("{}: {e}", old.display()))?;
-    }
-    let log = open_log(&dir)?;
+    let log = rotate_and_open_log(&dir)?;
     let err = log.try_clone().map_err(|e| e.to_string())?;
     let exe =
         std::env::current_exe().map_err(|e| format!("cannot find the lab executable: {e}"))?;
@@ -801,5 +807,27 @@ mod tests {
     fn tails_are_bounded() {
         assert_eq!(tail("a\n\nb\nc\n", 2, 100), "b\nc");
         assert_eq!(tail("abcdef", 5, 3), "def");
+    }
+
+    #[test]
+    fn concurrent_log_rotation_preserves_old_generation() {
+        let dir = tempfile::tempdir().unwrap();
+        let payload = format!("MARKER-OLD\n{}", "x".repeat(LOG_ROTATE_BYTES as usize + 16));
+        for round in 0..100 {
+            let sub = dir.path().join(format!("r{round}"));
+            std::fs::create_dir_all(&sub).unwrap();
+            std::fs::write(sub.join("loop.log"), &payload).unwrap();
+            std::thread::scope(|s| {
+                let d1 = &sub;
+                let d2 = &sub;
+                s.spawn(move || rotate_and_open_log(d1).unwrap());
+                s.spawn(move || rotate_and_open_log(d2).unwrap());
+            });
+            let rotated = std::fs::read_to_string(sub.join("loop.log.1")).unwrap();
+            assert!(
+                rotated.starts_with("MARKER-OLD\n"),
+                "round {round} lost old log generation"
+            );
+        }
     }
 }

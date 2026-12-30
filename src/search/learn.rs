@@ -78,6 +78,16 @@ impl Decisions {
         trace::shared_state(project, FILE)
     }
 
+    fn lock_path(project: &Project) -> Result<PathBuf, String> {
+        let file = Self::file(project)?;
+        Ok(file.with_file_name("retro.json.lock"))
+    }
+
+    fn lock(project: &Project) -> Result<std::fs::File, String> {
+        let path = Self::lock_path(project)?;
+        crate::archive::acquire_lock(&path, std::time::Duration::from_secs(30))
+    }
+
     pub fn load(project: &Project) -> Result<Self, String> {
         let file = Self::file(project)?;
         match std::fs::read_to_string(&file) {
@@ -317,6 +327,7 @@ fn add_alias(text: &str, alias: &str) -> Option<String> {
 
 /// `lab retro accept`: the query becomes an alias of its target record.
 pub fn accept(project: &Project, id: &str, record: Option<&str>) -> Result<ExitCode, String> {
+    let _lock = Decisions::lock(project)?;
     let mut decisions = Decisions::load(project)?;
     let all = proposals(project, None)?;
     let open = decisions.open(&all);
@@ -397,6 +408,7 @@ fn find<'m>(open: &[&'m Missed], id: &str) -> Result<&'m Missed, String> {
 
 /// `lab retro reject`: the proposals are never proposed again.
 pub fn reject(project: &Project, ids: &[String], note: Option<&str>) -> Result<ExitCode, String> {
+    let _lock = Decisions::lock(project)?;
     let mut decisions = Decisions::load(project)?;
     let all = proposals(project, None)?;
     let open = decisions.open(&all);
@@ -426,6 +438,7 @@ pub fn dismiss(project: &Project, key: &str, note: Option<&str>) -> Result<ExitC
         .ok_or_else(|| {
             format!("give the candidate as `tool:rule`, as `lab retro` prints it; got `{key}`")
         })?;
+    let _lock = Decisions::lock(project)?;
     let mut decisions = Decisions::load(project)?;
     if decisions.is_dismissed(tool, rule) {
         println!("{tool}:{rule} is dismissed already.");
@@ -525,5 +538,54 @@ mod tests {
         );
         assert_eq!(add_alias("# no front matter\n", "b"), None);
         assert_eq!(add_alias("---\naliases: one\n---\n", "b"), None);
+    }
+
+    #[test]
+    fn parallel_dismiss_and_thesaurus_writers_keep_every_update() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("research.toml"),
+            "[lab.search]\nthesaurus = \"thesaurus.txt\"\n",
+        )
+        .unwrap();
+        let project = Project::discover(dir.path(), None).unwrap();
+
+        std::thread::scope(|s| {
+            for i in 0..20 {
+                let p = &project;
+                s.spawn(move || {
+                    assert_eq!(
+                        dismiss(p, &format!("tool:rule-{i}"), Some("parallel")).unwrap(),
+                        ExitCode::SUCCESS
+                    );
+                    thesaurus::append(p, &[format!("term{i} = R{i}")]).unwrap();
+                });
+            }
+        });
+
+        let decisions = Decisions::load(&project).unwrap();
+        assert_eq!(decisions.dismissed.len(), 20);
+        let entries = thesaurus::load(&project).unwrap();
+        assert_eq!(entries.len(), 20);
+
+        let lines: Vec<usize> = entries.iter().map(|e| e.line).collect();
+        std::thread::scope(|s| {
+            for line in lines {
+                let p = &project;
+                s.spawn(move || {
+                    thesaurus::retire(p, line).unwrap();
+                });
+            }
+        });
+        let retired = thesaurus::load(&project).unwrap();
+        assert_eq!(retired.iter().filter(|e| e.retired).count(), 20);
+
+        // Held lock times out with a message naming the lock file.
+        let lock_path = dir.path().join("held.lock");
+        let _held =
+            crate::archive::acquire_lock(&lock_path, std::time::Duration::from_secs(1)).unwrap();
+        let err = crate::archive::acquire_lock(&lock_path, std::time::Duration::from_millis(30))
+            .unwrap_err();
+        assert!(err.contains("held.lock"), "{err}");
     }
 }

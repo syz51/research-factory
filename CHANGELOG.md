@@ -2,6 +2,12 @@
 
 Notable changes to `research-factory` (`lab`), in reverse chronological order.
 
+## 0.29.1 — 2026-12-30
+
+- `lab search`: single-source Traditional→Simplified Han folding from `claimcheck::script::fold` (removing the duplicate `src/search/han_fold.txt` table) and lock `retro.json` and thesaurus writes against parallel writers (`research-factory-419`).
+- `lab archive`, `lab lesson`, and `lab loop`: share front-matter validation between `lab archive update` and `done` when `write_indexes = false` (`research-factory-426`), lock `lab lesson set`/`review` writes with unique atomic temporary files (`research-factory-437`), and lock `loop.log` rotation in `lab loop --background` (`research-factory-438`).
+- Docs & CI: document `rf.papers-search/1` vs `rf.search/1` and the shared `claimcheck` library contract in `docs/interfaces.md` and `README.md`, refresh `docs/state-machines.md` across all 6 crates, and SHA-pin GitHub Actions in `.github/workflows/ci.yml`.
+
 ## 0.29.0 — 2026-12-29
 
 - `lab check` and `lab loop`: add `--no-store` for read-only verification (`#115`), bound each check with a timeout and process-group kill (`#102`), deduplicate identical dirty runs and skip past dirty runs in `repeats()` (`#116`), and persist loop signal state after each send while deduplicating open tasks in `board-notify` (`#103`).

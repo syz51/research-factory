@@ -6,10 +6,8 @@
 //! `unicode61` alone makes one word of a whole run of such characters, up to
 //! the next space or punctuation mark.
 
-use std::collections::HashMap;
 use std::ffi::{c_char, c_int, c_void};
 use std::ptr;
-use std::sync::OnceLock;
 
 use rusqlite::{Connection, ffi};
 
@@ -26,21 +24,11 @@ pub fn unspaced(c: char) -> bool {
 }
 
 /// The simplified form of a traditional Chinese character; any other
-/// character as it is. One character for one, so it folds text for a
-/// comparison and does not convert it: `乾` and `干` fold alike.
+/// character as it is. Single-sourced from `claimcheck::script::fold`
+/// (backed by OpenCC's `TSCharacters.txt`) so folding stays identical across
+/// tools: `乾` and `干` fold alike.
 pub fn fold(c: char) -> char {
-    static TABLE: OnceLock<HashMap<char, char>> = OnceLock::new();
-    let table = TABLE.get_or_init(|| {
-        include_str!("han_fold.txt")
-            .lines()
-            .filter(|line| !line.starts_with('#'))
-            .filter_map(|line| {
-                let mut chars = line.chars();
-                Some((chars.next()?, chars.next()?))
-            })
-            .collect()
-    });
-    table.get(&c).copied().unwrap_or(c)
+    claimcheck::script::fold(c)
 }
 
 /// The ASCII form of a full-width digit or Latin letter, as Chinese and
@@ -420,14 +408,27 @@ mod tests {
 
     #[test]
     fn folding_twice_changes_nothing() {
-        for line in include_str!("han_fold.txt").lines() {
-            let Some(c) = line.chars().next().filter(|c| *c != '#') else {
-                continue;
-            };
-            assert_ne!(fold(c), c, "{c} folds to itself");
-            assert_eq!(fold(fold(c)), fold(c), "{c} folds twice");
+        let mut folded = 0usize;
+        for range in [
+            0x3400u32..=0x4DBF,
+            0x4E00..=0x9FFF,
+            0xF900..=0xFAFF,
+            0x20000..=0x323AF,
+        ] {
+            for cp in range {
+                let Some(c) = char::from_u32(cp) else {
+                    continue;
+                };
+                let f = fold(c);
+                if f != c {
+                    folded += 1;
+                    assert_eq!(fold(f), f, "{c} folds twice");
+                }
+            }
         }
+        assert_eq!(folded, 4148);
         assert_eq!((fold('學'), fold('学'), fold('a')), ('学', '学', 'a'));
+        assert_eq!((fold('乾'), fold('發'), fold('髮')), ('干', '发', '发'));
     }
 
     #[test]

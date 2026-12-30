@@ -95,12 +95,38 @@ const HEADER: &str = "# Equivalent search terms for `lab search`: one entry per 
                       separated by `=`.\n# `lab retro` proposes entries; a line that starts \
                       with `retired:` is no longer applied.\n";
 
+fn lock_path(project: &Project, file: &Path) -> PathBuf {
+    let canonical_file = file
+        .parent()
+        .and_then(|p| std::fs::canonicalize(p).ok())
+        .and_then(|p| file.file_name().map(|n| p.join(n)))
+        .unwrap_or_else(|| file.to_path_buf());
+    let canonical_root =
+        std::fs::canonicalize(&project.root).unwrap_or_else(|_| project.root.clone());
+    if canonical_file.starts_with(&canonical_root) {
+        return project.state_dir.join("lab").join("thesaurus.lock");
+    }
+    // External/shared thesaurus outside project root: hash its path into temp_dir
+    // so separate projects sharing one file serialize on the same lock without
+    // leaving a lock file in a tracked directory.
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(canonical_file.to_string_lossy().as_bytes());
+    let hex: String = digest.iter().take(8).map(|b| format!("{b:02x}")).collect();
+    std::env::temp_dir().join(format!("lab-thesaurus-{hex}.lock"))
+}
+
+fn lock(project: &Project, file: &Path) -> Result<std::fs::File, String> {
+    let lock_file = lock_path(project, file);
+    crate::archive::acquire_lock(&lock_file, std::time::Duration::from_secs(30))
+}
+
 /// Appends entry lines to the thesaurus, creating the file with a header.
 /// Returns the file.
 pub fn append(project: &Project, lines: &[String]) -> Result<PathBuf, String> {
     let file = path(project).ok_or(
         "no thesaurus configured: set `thesaurus = \"<path>\"` in [lab.search] of research.toml",
     )?;
+    let _guard = lock(project, &file)?;
     let mut text = match std::fs::read_to_string(&file) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => HEADER.to_string(),
@@ -122,6 +148,7 @@ pub fn append(project: &Project, lines: &[String]) -> Result<PathBuf, String> {
 /// Marks the entry on `line` retired. Returns the entry's text.
 pub fn retire(project: &Project, line: usize) -> Result<String, String> {
     let file = path(project).ok_or("no thesaurus configured in [lab.search]")?;
+    let _guard = lock(project, &file)?;
     let text = std::fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?;
     let entries = parse(&text, &file)?;
     let entry = entries

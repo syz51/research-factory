@@ -577,11 +577,21 @@ fn write_new(path: &Path, text: &str) -> Result<(), String> {
         .map_err(|e| format!("{}: {e}", path.display()))
 }
 
-/// Rewrites an existing lesson through a temporary file and rename.
+/// Acquires an exclusive lock on `<state_dir>/lab/lessons.lock` around lesson
+/// read-modify-write operations so concurrent `lab lesson set`/`review` calls
+/// cannot race or lose history entries without leaving a lock file in the
+/// tracked `lessons/` directory.
+pub fn lock(project: &crate::config::Project) -> Result<std::fs::File, String> {
+    crate::archive::acquire_lock(
+        &project.state_dir.join("lab").join("lessons.lock"),
+        std::time::Duration::from_secs(30),
+    )
+}
+
+/// Rewrites an existing lesson atomically through a unique temporary file and rename.
 pub fn save(lesson: &Lesson) -> Result<(), String> {
-    let tmp = lesson.path.with_extension("md.tmp");
-    std::fs::write(&tmp, lesson.render()?).map_err(|e| format!("{}: {e}", tmp.display()))?;
-    std::fs::rename(&tmp, &lesson.path).map_err(|e| format!("{}: {e}", lesson.path.display()))
+    let rendered = lesson.render()?;
+    crate::archive::write_atomically(&lesson.path, rendered.as_bytes())
 }
 
 #[cfg(test)]
@@ -949,5 +959,42 @@ mod tests {
             let err = Lesson::parse(&path, &doc).unwrap_err();
             assert!(err.contains(want), "expected {want:?}, got: {err}");
         }
+    }
+
+    #[test]
+    fn concurrent_locked_lesson_writes_never_lose_history_or_fail_io() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = crate::config::Project::discover(dir.path(), None).unwrap();
+        let lessons_dir = project.lessons_dir();
+        create(&lessons_dir, meta("concurrent-1"), "Body.").unwrap();
+
+        std::thread::scope(|s| {
+            for i in 0..20 {
+                let p = &project;
+                let d = &lessons_dir;
+                s.spawn(move || {
+                    let _guard = lock(p).unwrap();
+                    let mut all = load(d).unwrap();
+                    let lesson = all
+                        .iter_mut()
+                        .find(|l| l.meta.id == "concurrent-1")
+                        .unwrap();
+                    lesson.append_history(&format!("2026-12-30: note-{i}"));
+                    save(lesson).unwrap();
+                });
+            }
+        });
+
+        let all = load(&lessons_dir).unwrap();
+        let lesson = all.iter().find(|l| l.meta.id == "concurrent-1").unwrap();
+        for i in 0..20 {
+            assert!(
+                lesson.body.contains(&format!("note-{i}")),
+                "lost note-{i} in:\n{}",
+                lesson.body
+            );
+        }
+        assert!(!lessons_dir.join(".lessons.lock").exists());
+        assert!(project.state_dir.join("lab").join("lessons.lock").exists());
     }
 }

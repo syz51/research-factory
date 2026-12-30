@@ -1654,6 +1654,7 @@ fn lesson(project: &Project, cmd: LessonCommand) -> Result<ExitCode, String> {
             force,
             adopted,
         } => {
+            let _lock = lessons::lock(project)?;
             let mut all = lessons::load(&dir)?;
             let lesson = all
                 .iter_mut()
@@ -1686,6 +1687,7 @@ fn lesson(project: &Project, cmd: LessonCommand) -> Result<ExitCode, String> {
             println!("{} is now {}", id, status.as_str());
         }
         LessonCommand::Review { id, count, note } => {
+            let _lock = lessons::lock(project)?;
             let mut all = lessons::load(&dir)?;
             let lesson = all
                 .iter_mut()
