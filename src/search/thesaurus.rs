@@ -95,12 +95,23 @@ const HEADER: &str = "# Equivalent search terms for `lab search`: one entry per 
                       separated by `=`.\n# `lab retro` proposes entries; a line that starts \
                       with `retired:` is no longer applied.\n";
 
+fn lock(file: &Path) -> Result<std::fs::File, String> {
+    let mut name = file
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_default();
+    name.push(".lock");
+    let lock_path = file.with_file_name(name);
+    crate::archive::acquire_lock(&lock_path, std::time::Duration::from_secs(30))
+}
+
 /// Appends entry lines to the thesaurus, creating the file with a header.
 /// Returns the file.
 pub fn append(project: &Project, lines: &[String]) -> Result<PathBuf, String> {
     let file = path(project).ok_or(
         "no thesaurus configured: set `thesaurus = \"<path>\"` in [lab.search] of research.toml",
     )?;
+    let _guard = lock(&file)?;
     let mut text = match std::fs::read_to_string(&file) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => HEADER.to_string(),
@@ -122,6 +133,7 @@ pub fn append(project: &Project, lines: &[String]) -> Result<PathBuf, String> {
 /// Marks the entry on `line` retired. Returns the entry's text.
 pub fn retire(project: &Project, line: usize) -> Result<String, String> {
     let file = path(project).ok_or("no thesaurus configured in [lab.search]")?;
+    let _guard = lock(&file)?;
     let text = std::fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?;
     let entries = parse(&text, &file)?;
     let entry = entries

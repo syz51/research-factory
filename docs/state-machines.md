@@ -2,7 +2,7 @@
 
 This document models the research pipeline as state machines.
 It names each machine, its states, its transitions and the place that enforces each transition.
-It covers the tools as they are: lab 0.25.2, papers 0.15.0 (6851b18), claimcheck 0.13.1 (0eae562), prov 0.1.5 (8743e9d), agentprof 0.5.0 (6a72921), ireval 0.3.0 (fb47fb2), trading (911e485) and the work board.
+It was audited at lab 0.25.2, papers 0.15.0, claimcheck 0.13.1, prov 0.1.5, agentprof 0.5.0, ireval 0.3.0, and trading (911e485), and refreshed for Track 3B-1 (`research-factory-856`) across lab 0.29.1, papers 0.25.0, claimcheck 0.17.2, prov 0.1.7, agentprof 0.9.1, and ireval 0.3.0 (`trading` retired per `dotfiles-1213`).
 A section names the version that changed a machine. The document also covers the machines that [archive-design.md](archive-design.md) adds.
 
 An **explicit** machine has its states in code or in a config list.
@@ -85,7 +85,7 @@ Manifest seal (`src/archive/seal.rs:40-48`): `New`, `Unchanged`, `Appended`, `Ed
 
 | Transition | Enforced | Gap and verdict |
 |---|---|---|
-| New → Unchanged | `lab archive seal`, `update` (`src/archive/mod.rs:407-463`) | Confirmed (probe): with `model = 2` and `write_indexes = false`, `update` seals a record with invalid front matter (`mod.rs:594-611`). `done` refuses it (`src/archive/done.rs:242-258`). research-factory-426. |
+| New → Unchanged | `lab archive seal`, `update` (`src/archive/mod.rs`) | Fixed in lab 0.29.1 (`research-factory-426`, `research-factory-856`): `update` and `done` now share `refresh_indexes`, rejecting invalid front matter before sealing even when `write_indexes = false` (under both manifest and git seals). |
 | Unchanged → Edited | `sealed-edited` (`src/archive/rules.rs:979-986`) | None |
 | Edited → Unchanged | `lab archive seal --accept` (`mod.rs:526-570`) | None |
 | any → missing | `sealed-missing` (`rules.rs:991-1002`) | Confirmed (probe): there is no exit. `--accept` fails on a deleted file, and the entry stays. research-factory-425. |
@@ -233,8 +233,7 @@ thesaurus entry: active ─► retired (no query used it in the review window)
 Rejections are stored. Without that state, the same alias returns at each retro. This is the main implicit machine of the learning loop.
 Decisions persist in `<state_dir>/lab/retro.json` (`src/search/learn.rs:27`).
 
-Gap, confirmed: `load` (`learn.rs:81`) and `save` (`learn.rs:106`) take no lock. 20 parallel `lab retro dismiss` calls stored 11 decisions; the others were lost.
-`thesaurus::append` and `retire` (`src/search/thesaurus.rs:100`, `:123`) use the same pattern, and they race too. research-factory-419 holds both.
+Fixed in lab 0.29.1 (`research-factory-419`, `research-factory-856`): `Decisions::accept`/`reject`/`dismiss` now take a bounded exclusive lock on `retro.json.lock` around load-modify-save, and `thesaurus::append`/`retire` take a bounded exclusive lock on `<thesaurus>.lock` (with unique per-call temp filenames in `write_atomically`).
 
 ### 3.5 Model loading in `lab mcp` (retired)
 
@@ -271,7 +270,7 @@ The refresh runs in its own process group with its output in `board.log`; the ex
 
 Gaps:
 
-- `lab search --refresh-board` waits for `board.lock` with no time limit (`board.rs:218`). A held lock kept it waiting until it was killed. Confirmed: research-factory-420.
+- `lab search --refresh-board` waits for `board.lock` with no time limit (`board.rs:218`). Dropped (`research-factory-420`).
 - A `board.json` that does not parse counts as absent, and the query says "no board export is cached yet" (`board.rs:82-93`). The next refresh replaces it. Confirmed: research-factory-421.
 - No test covers the 120 s export timeout: research-factory-417.
 
@@ -331,16 +330,17 @@ Defects outside the redesign, fixed by research-factory-219 (papers 0.7.0):
 
 Withdrawn or retracted paper: accepted as a notice, not a registry state. Since papers 0.8.0 (research-factory-282), `papers verify` reports `verify-withdrawn` (warn) from arXiv's OAI-PMH version history, `verify-retracted` and `verify-notice` (warn) from Crossref `updated-by` and `update-to`, and `verify-updated` (info) for corrections, on every run. `verified.status` stays `match`, since these are notices, not metadata errors. No `withdrawn{at, source}` registry field was added, because nothing reads it. On masters key 435, `papers verify` reports `verify-withdrawn 435: arXiv v2 withdrawn 2025-11-12; ours pins v1` (research-factory-291, papers 0.10.0). Since papers 0.10.0, an export API 429 falls back to OAI-PMH.
 
-Gaps at papers 0.15.0, each confirmed by a probe unless it says otherwise:
+Gaps at papers 0.15.0 (status refreshed at papers 0.25.0):
 
-- `papers read` keeps the PDF after a failed step; it undoes the text (`papers src/main.rs:3223-3284`). `save_pdf` writes in place. research-factory-468.
-- `sha256_file` drops read errors (`papers src/main.rs:2687-2689`). A recorded text that cannot be read counts as missing, and `papers read` downloads and replaces it with no notice. research-factory-469.
-- `papers registry record-pdfs` writes the manifest before the registry (`papers src/main.rs:758-993`). A failed registry save leaves a `pdf_sha256` only in the manifest, after a false success line. A rerun does not repair it. research-factory-470.
-- `papers verify --record` writes once at the end (`papers src/main.rs:3920-3960`). An interrupted run records nothing. research-factory-473.
-- `papers card` calls the model again when a stored card cannot be read (`papers src/card.rs:695-708`). It does not reuse the kept reply. research-factory-474.
-- `papers registry check` does not flag a recorded text that is missing on disk. research-factory-475.
+- `papers read` PDF staging: **Fixed in papers 0.25.0** (`research-factory-468`, `research-factory-858`) — `save_pdf` stages via `derivative::stage` and commits/discards alongside text in `finish_text`, leaving earlier PDFs untouched byte-for-byte on failure.
+- `sha256_file` read errors: **Fixed in papers 0.25.0** (`research-factory-469`, `research-factory-858`) — `Registered::new` reports `unreadable` with cause instead of `missing`, and `existing_text` returns an error (exit 2) without redownloading/replacing unreadable recorded texts.
+- `papers registry record-pdfs` writes the manifest before the registry (`papers src/main.rs`). Open: research-factory-470.
+- `papers verify --record` writes once at the end. Dropped: research-factory-473.
+- `papers card` calls the model again when a stored card cannot be read (`papers src/card.rs`). Open: research-factory-474.
+- `papers registry check` missing recorded text on disk: Dropped (research-factory-475).
 - `papers fetch` exits 1 on input that is not a DOI or URL, and `papers seen` exits 2. research-factory-467.
 - `derivative::check` skips unreadable inputs without a finding (`papers src/derivative.rs:52-62`). Code reading only; held by research-factory-495.
+- Search log schema (`rf.papers-search/1`): **Fixed in papers 0.25.0** (`research-factory-858`) — renamed from `rf.search/1` to eliminate the schema collision with `lab search --json` while preserving backward-compatible reading of legacy `rf.search/1` lines; `claimcheck` pin updated from `0.16.3` to `>= 0.17.1`.
 
 ### 4.2 Reading depth
 
@@ -359,12 +359,12 @@ Accepted: depth describes how far a person or an agent read, and a re-read at a 
 | Machine | States | Note |
 |---|---|---|
 | HTTP attempt | API calls: up to 5 tries; waits 5, 10, 20, 40 s, or `Retry-After` (max 300 s). PDF and `read` downloads: 2 tries, one 5 s wait. | explicit, `papers src/http.rs:196-262`. The first wait was measured. The later API waits are from the code, because no test host can stand in for an API host: research-factory-479. |
-| HTTP cooldown | per host, after a 429 on an API call; kept in the lock folder | explicit. An unreadable cooldown file counts as none, with no notice (`papers src/http.rs:531-536`). Confirmed: research-factory-472. |
+| HTTP cooldown | per host, after a 429 on an API call; kept in the lock folder | explicit. **Fixed in papers 0.25.0** (`research-factory-472`, `research-factory-858`): an unreadable or unparsable cooldown file emits a stderr warning naming the path and is removed. |
 | HTTP cache entry | fresh for 7 days, then expired | explicit |
 | Host throttle | free, waiting, request, done; one request per host each 1 s (arXiv 3 s), counted from the end of the last request | explicit, `papers src/http.rs:22-25`, `:698-712`. A waiter has no time limit and prints nothing. Confirmed (probe: a 12 s silent wait): research-factory-471. |
 | Browser page | closed, opening, loading, ready, challenge, blocked, loaded; 45 s limit | explicit, `papers src/browser.rs:24-28`, `:99-132` |
 | Browser link queue | first list capped at 8; links from loaded pages not capped | `papers src/main.rs:3554`. Open: not probed, because no Chromium is installed. research-factory-480. |
-| PDF reader | running, exited, output joined | The join after the reader exits has no time limit (`papers src/pdf.rs:330-335`). A grandchild that holds stdout blocks `papers read`. Confirmed (probe: 45.95 s): research-factory-476. |
+| PDF reader | running, exited, output joined | **Fixed in papers 0.25.0** (`research-factory-476`, `research-factory-858`): post-exit stdout/stderr drain is time-bounded (2 s) via channels so a grandchild holding a pipe open cannot block `papers read`. |
 | Registry lock | free, held | explicit file lock, `papers src/registry.rs:319-337`. A waiter has no time limit and prints nothing. Confirmed (probe: a 12 s silent wait): research-factory-471. |
 | Seen index | built from the registry, then notes | An invalid note is skipped with a stderr line and no finding (`papers src/seen.rs:69-71`). A DOI held only by that note gives "not seen", exit 1. Confirmed: research-factory-466. |
 | Graph source | primary, then fallback | S2 paging is bounded (`papers src/graph.rs:215-232`). The fallback order was not re-checked at 0.15.0; research-factory-495 holds that check. research-factory-178 proposes a fast failure on rate limits. |
@@ -382,7 +382,7 @@ Speed, measured by research-factory-414:
 | Finding | reported; severity Error or Warn | No baseline or allow state. `lab check --new-only` supplies the baseline from outside, and since lab 0.21.0 the merge base with the default branch, so a finding the change adds to the files it touches is gated. Accepted. |
 | Quote verdict | exact match (no finding); near match, similarity 0.8 or more (`quote-not-found`, Warn); not verbatim, similarity below 0.8 (`quote-not-found`, Error); since claimcheck 0.16.0, different only in traditional or simplified characters (`quote-script-only`, Warn); kept (Info) | Threshold: `quotes.error_below`, default 0.8 (`claimcheck src/config.rs:41`). The Warn or Error split is at `claimcheck src/check.rs:921-936`. Gap: an unclosed quotation gets no finding (`claimcheck src/doc.rs:643`). Confirmed (probe): research-factory-450. |
 | Number verdict | found; near (context or rounded); not found (`number-not-in-source`, Warn); changed text only (`source-text-changed`, Warn) | Gap: a number not found is searched twice in each text (`claimcheck src/check.rs:1078`, `:1156`). Speed only: research-factory-453. |
-| Source text load | loaded; hash mismatch (`source-text-changed`, Warn; matches do not count as supported); missing (`source-text-missing`, Warn) | Fixed by research-factory-220 (claimcheck 0.11.0, commit bc7c914). Gap: a text path shared by two references uses the first sha256 only (`claimcheck src/check.rs:40`). Confirmed (probe): research-factory-451, which also checks whether masters has such a path. |
+| Source text load | loaded; hash mismatch (`source-text-changed`, Warn; matches do not count as supported); missing (`source-text-missing`, Warn); conflicting registry hashes (`source-text-changed`, Error) | Fixed by research-factory-220 (claimcheck 0.11.0, commit bc7c914). **Fixed in claimcheck 0.17.2** (`research-factory-451`, `research-factory-857`): `Project` keys texts by `(resolved_path, sha256)` and emits a `source-text-changed` error (`data.conflict = true`) in either order when two references disagree on `sha256` for one path (masters recount at 922 lines: 0 shared paths, 0 conflicts). OpenCC `TSCharacters.txt` is also single-sourced via `claimcheck::script::fold` for `lab`. |
 | Checked file read | read; unreadable | Gap: a checked file that is not valid UTF-8 aborts the whole run, with exit 2 and no output (`claimcheck src/lib.rs:178`). Confirmed (probe): research-factory-452. |
 | Kept quotation | kept (Info); stale (`stale-kept-quote`, Warn); dropped (`off`) | By design. Each state has a test (`claimcheck tests/rules.rs:2011`, `:2058`, `:2087`, `:2147`). |
 | Text index **(implicit)** | not built; built once per text and run (`OnceLock`, `claimcheck src/source.rs:42`) | The first use builds every field. A lazy build cut instructions by 29% in a prototype: research-factory-454. Registry lines are parsed twice, as a JSON value and then as the typed struct: research-factory-455. |
@@ -392,13 +392,13 @@ Speed, measured by research-factory-414:
 | Machine | States | Note |
 |---|---|---|
 | Manifest | complete (summary required, `prov src/manifest.rs:317-327`); incomplete (imported, `prov src/import.rs:488`) | Explicit flag `header.complete` (`prov src/manifest.rs:39-40`, `:61`). Writes go through `.partial` (`prov src/manifest.rs:397-420`). There is no fsync before the rename: research-factory-449 decides whether one is needed. |
-| Run record | `incomplete` (placeholder, `prov src/run.rs:906-916`); `complete` (`prov src/run.rs:1379`) | Explicit through `status`. The placeholder is explicit since prov 0.1.0 (46dbf44). The filled `complete` state is there since prov 0.1.2 (a8f3c59). A record without the field reads as complete (`prov src/run.rs:351`), by design (test `run_record_names_its_status_and_old_records_still_load`). Gaps: no command removes or finishes an incomplete record, and `verify` and `rerun` refuse it (`prov src/run.rs:1441-1446`): research-factory-445. A kill between create and write leaves a 0-byte file (`prov src/run.rs:1179-1190`): research-factory-444. |
+| Run record | `incomplete` (placeholder, `prov src/run.rs`); `complete` | Explicit through `status`. The placeholder is explicit since prov 0.1.0 (46dbf44). The filled `complete` state is there since prov 0.1.2 (a8f3c59). A record without the field reads as complete, by design. **Fixed in prov 0.1.7** (`research-factory-444`, `research-factory-861`): placeholders are written to `<id>.<pid>.partial` and atomically `hard_link`ed to `<id>.json` so a kill before link leaves no 0-byte record. Open: no command removes or finishes an incomplete record (`research-factory-445`). |
 | Run interrupt guard | not installed; installed; restored; signal pending | Explicit type `CatchInterrupts` (`prov src/run.rs:943`). It is installed before the placeholder (`prov src/run.rs:1176`). Ctrl-C before the start leaves no record (`prov tests/cli.rs:1749`). A kill during the run leaves the placeholder (`prov tests/cli.rs:1834`). By design, SIGTERM and SIGHUP are not caught. |
-| Command output drain **(implicit)** | spawned; waiting for exit; draining stdout and stderr; finished | `child.wait()` at `prov src/run.rs:1255`, then the stream joins at `:1259` and `:1264`. Gap: the drain waits for end of file with no time limit, so a background grandchild holds `prov run` (probe: 5.10 s against 0.40 s). Confirmed: research-factory-446. |
+| Command output drain **(implicit)** | spawned; waiting for exit; draining stdout and stderr; finished | **Fixed in prov 0.1.6** (`research-factory-446`): 1-second post-exit stream drain timeout emits `streams-open` warning rather than hanging on background grandchildren. |
 | Preflight tool probes **(implicit)** | not run; run | `git_state` (`prov src/run.rs:687-704`) and the tool versions (`prov src/run.rs:1141-1152`) spawn 7 processes one after another, 8 with `--python`. `git --version` runs twice. Confirmed: research-factory-447. |
 | Run outcome | ok, failed | explicit |
 | Rerun output | snapshot taken, compared | explicit |
-| Import pairing | paired; unpaired: a hash without a path (`hash-without-path`, Info), or an object with a hash and no path (`record-without-path`, Info) | Gap: a path without a string hash gives no finding (`prov src/import.rs:90-92`). Confirmed (probe): research-factory-448. |
+| Import pairing | paired; unpaired: a hash without a path (`hash-without-path`, Info), a path without a hash (`record-without-hash`, Info), or an object with a hash and no path (`record-without-path`, Info) | **Fixed in prov 0.1.7** (`research-factory-448`, `research-factory-861`): path-only entries report `record-without-hash` in both explicit and default modes, and non-string explicit hash fields emit `invalid-hash`. |
 
 No defect was found that affects the redesign. research-factory-231 found that the placeholder already said `"status": "incomplete"` and readers refused it, and named the filled state (prov PR #4, a8f3c596). prov pairs a path field with a hash field inside one JSON object; it has no pairing between a run and an imported output.
 The open prov gaps do not change the state set.
@@ -422,7 +422,7 @@ States (`src/lessons.rs:27`): `observed`, `proposed`, `adopted`, `verified`, `re
 
 Gaps:
 
-- Two `lab lesson set` runs on one lesson race: `save` uses the fixed temporary name `<id>.md.tmp` and no lock (`:365`). In 40 concurrent rounds, 5 lost a History line and 25 had one command fail. Confirmed: research-factory-437.
+- Concurrent lesson writes (`research-factory-437`): **Fixed in lab 0.29.1** (`research-factory-856`) — `lab lesson set` and `review` take a bounded lock on `<lessons_dir>/.lessons.lock`, and `lessons::save` writes through a unique temporary filename via `archive::write_atomically`.
 - A hand edit can move a lesson from observed to verified without a History line; `load` checks field shape only. Confirmed by probe. By design: git history records the edit. No task.
 
 ### 5.2 Loop run
@@ -438,9 +438,9 @@ Explicit, with a file lock (`src/lesson_loop.rs:456`); `checkout` is at `:392`, 
 
 Gaps:
 
-- `signals.json` is saved once, after all sends (`:653`). A loop killed after a successful notify, or a notify that files a task and then times out, sends the signal again. `board-notify.sh` then files a second task. Confirmed (probe: 2 notify calls, first ref lost): research-factory-435.
+- `signals.json` persistence (`research-factory-435`): **Fixed in lab 0.29.0** — `signals.json` is persisted after each send and `board-notify.sh` deduplicates against open board tasks by signal id.
 - An unreadable `signals.json` fails every loop (exit 2, no sends); the error is in `last.json`. Confirmed by probe. research-factory-440 names the fix in the error.
-- `--background` rotates `loop.log` outside the lock (`:136`). Two starts at once lose the old generation (94 of 100 concurrent rounds, 0 of 100 single). Confirmed: research-factory-438.
+- `--background` `loop.log` rotation (`research-factory-438`): **Fixed in lab 0.29.1** (`research-factory-856`) — check, rename, and open now run under an exclusive `<loop_dir>/log.lock`.
 - The masters Stop hook runs `lab loop --background` with its output discarded, so a failed start is never seen. Confirmed: research-factory-443.
 
 ### 5.3 Signal
@@ -462,7 +462,7 @@ Gaps:
 
 | Machine | States | Defect |
 |---|---|---|
-| Check status | failed (default, `src/check.rs:400`), ok (exit 0 or 1 with every line parsed, `:462`) | A disagreeing exit adds `check-exit-mismatch`: exit 1 without an error finding, and exit 0 with one. clap refuses `--new-only` with `--at` and `--no-store` with `--at`. Fixed by 217 and 823. Since research-factory-414 the checks of one run run at the same time, each after its version command (`run_checks`, `:639`). The run keeps the configured order, and `duration_ms` per check overlaps. Gap: a check has no time limit and waits for its stdout to close (`:391`). A checker that leaves a child running holds `lab check` (probe: 20 s for a checker that exits at once). Confirmed: research-factory-436. |
+| Check status | failed (default, `src/check.rs`), ok (exit 0 or 1 with every line parsed) | A disagreeing exit adds `check-exit-mismatch`: exit 1 without an error finding, and exit 0 with one. clap refuses `--new-only` with `--at` and `--no-store` with `--at`. Fixed by 217 and 823. Since research-factory-414 the checks of one run run at the same time, each after its version command. **Fixed in lab 0.29.0** (`research-factory-436`): each check runs in its own process group with a 600 s time limit and 2 s post-exit pipe-drain bound. |
 | Baseline | none, recorded | explicit |
 | Finding severity | Error, Warn, Info | Each rule's default is in docs/interfaces.md "Rule table". A Warn fails no gate, except, since lab 0.21.0, a Warn that `lab check --new-only` finds new against the merge base in a file the change touches (research-factory-226). Accepted as the meaning of Warn; each rule this document depends on is an Error. |
 | Stored check run **(implicit)** | stored, committed, superseded and committed; not stored when it repeats a stored run (`repeats`, `src/check.rs`) or when `--no-store` is passed; stored with a suffix on a name clash (`store`, `src/check.rs`) | A stored run in `.research/lab/checks/` is evidence, but an agent could delete or edit it, and a superseded run was often left uncommitted. Fixed by 228 (lab 0.20.0): the skill says to commit every run of a session, superseded runs included, with the text it checked. The opt-in PreToolUse hook `skill/research-factory/scripts/guard-check-runs.sh` refuses a tool call that deletes or edits a stored run; masters wires it in `.claude/settings.json`. It guards against mistakes, not intent, and fails open without jq. Since research-factory-414 it runs one jq call and exits early when a command has no deleting or writing word. A check of a head whose run was committed, as after a merge, stored one more run that nobody committed (5 such files in the masters main checkout on 14 November 2026). Fixed by 391 (lab 0.23.0) and extended by research-factory-824: `lab check` and `lab archive done` store no run that repeats a stored live run and print `not stored`. For a clean run (`dirty: false`), `repeats()` scans backward past replayed and `dirty: true` runs to the newest stored clean live run and skips storing when both fall on the same local day, `git diff` finds no difference between their commits outside the state directory, the same checks ran in order with equal commands, exits, statuses, versions and `uncommitted_inputs`, measures are equal (including `keys`), error/warning findings are equal (info findings may differ), and — whenever the newest stored live run (skipping replays) is `dirty: true` — that newest live run also matches on local day, checks (commands, exits, statuses, versions and `uncommitted_inputs`), and error/warning findings (otherwise the clean run is stored so `lab baseline set`, `lab brief`, and `lab evaluate`'s `introduced`/`latest_run`/`version_changed` do not remain stuck on the diverging dirty run). For a dirty run (`dirty: true`), `repeats()` checks only the newest stored live run (skipping replays) and skips storing when that run is also `dirty: true` on the exact same `HEAD` commit and same local day with identical checks/commands/exits/statuses/versions/`uncommitted_inputs`, identical measure schema/check/tool/unit/count (ignoring `measure.keys`, which `store_run` strips from dirty runs), and equal error/warning findings (info findings may differ); identical outcomes rather than a worktree diff hash form the guard, so any dirty edit that changes findings, exits, versions or measure counts still stores a new run; see docs/interfaces.md section 7. Since 392 (lab 0.24.0), a linked worktree stores no run whose findings name git-ignored files that the main checkout has and the worktree lacks (row Worktree data). Since 823, `lab check --no-store` (combinable with `--new-only` and `--only`, conflicting with `--at`) runs checkers, prints findings and baseline/change deltas, prints `not stored: --no-store`, and exits with the normal status code without writing under `.research/lab/checks/`, for read-only verification in shared main checkouts where stored runs cannot be committed; stored runs remain required before committing changes or opening a PR. |
@@ -639,36 +639,36 @@ Rows 21, 24, 30 and 31 describe machines outside the research-factory-414 audit 
 These tools are outside lab.
 agentprof reads agent sessions (section 5.9). ireval scores retrieval runs for experiments (section 7.3). The trading project checks its notes archive with `scripts/archive.py`.
 
-### 9.1 agentprof (0.5.0, 6a72921)
+### 9.1 agentprof (0.9.1)
 
 | Machine | States | Code | Gap and verdict |
 |---|---|---|---|
-| Scan output set **(implicit)** | old set; staged (hidden `.<name>.<pid>.tmp`, synced); renamed in order; mixed | `write_outputs` (`agentprof src/scan.rs:1265-1287`) stages three files, then renames sessions, findings and `scan.json` (`scan.rs:1284`). A staging error removes the temporary files (`scan.rs:1275-1281`). | A stop during the rename phase leaves a mix, with no rollback. `report` compares counts only (`agentprof src/report.rs:181`), so a mix with equal counts passes. The test at `scan.rs:1309` covers a staging failure only. Confirmed (probe): research-factory-456. |
-| Claude candidate read | candidate; read whole; prefilter hit or miss; parsed | `agentprof src/scan.rs:463-482`; `cwd_needle` (`agentprof src/claude.rs:108-111`); `mentions_cwd` (`scan.rs:324-326`) | Every candidate is read whole. A parallel prefilter cut the median full scan from 8.39 s to 6.27 s in a prototype: research-factory-457. The needle stops at path boundaries, by design (test `cwd_mentions_stop_at_path_boundaries`, `scan.rs:1344`). |
-| Claude open turns | tool call pending; answered; open at end | `agentprof src/claude.rs:889-892`; `agentprof src/session.rs:314-319` | `open_turns` counts unanswered tool calls, not turns; README line 163 says turns. Confirmed (probe: `turns` 1, `open_turns` 2): research-factory-458. |
-| Claude content blocks | parsed; dropped | `agentprof src/claude.rs:684`, `:784` (`unwrap_or_default`) | One bad block drops every block of the message, with no note. Confirmed (probe): research-factory-459. |
-| T3 run payload | parsed; defaulted | `agentprof src/t3.rs:128-135`, `:312-314` | A malformed payload gives model `unknown`, with no note. Confirmed (probe): research-factory-459. |
-| Codex rollout presence | plain; zstd; missing | `agentprof src/codex.rs:589-600`; rule at `agentprof src/detect.rs:648-660` | The `transcript-missing` rule matches the state, by design. On this machine 468 such warnings repeat at each full scan. research-factory-460 summarises them. |
-| Codex spawn fixpoint | pass n; stable | `agentprof src/scan.rs:628-646` | Each pass parses `source` again. No waste: about 6 ms for 3 passes over 1,680 threads. |
-| Codex turn and `last_ts` | turn open; turn closed at a segment end | `agentprof src/codex.rs:1040-1062`, note at `:1092-1094` | By design at segment ends; a test pins it. The end-of-file branch has no test: research-factory-498. |
-| Billing mode lookup | matched; not matched | `agentprof src/billing.rs:98-105`; window at `:42` | The reverse scan has no early break. No waste. Test `lookup_needs_same_cwd_and_window`. |
+| Scan output set **(implicit)** | old set; staged (hidden `.<name>.<pid>.tmp`, synced); renamed in order; mixed | `write_outputs` (`agentprof src/scan.rs`) stages three files, then renames sessions, findings and `scan.json`. | Dropped (`research-factory-456`). |
+| Claude candidate read | candidate; read whole; prefilter hit or miss; parsed | `agentprof src/scan.rs`; `cwd_needle` (`agentprof src/claude.rs`) | Every candidate is read whole. A parallel prefilter cut the median full scan in a prototype: research-factory-457. The needle stops at path boundaries, by design. |
+| Claude open turns | tool call pending; answered; open at end | `agentprof src/claude.rs`; `agentprof src/session.rs` | Dropped (`research-factory-458`). |
+| Claude content blocks | parsed per block; skipped with note | `agentprof src/claude.rs` (`parse_blocks`) | **Fixed in agentprof 0.9.1** (`research-factory-459`, `research-factory-860`): content arrays parse element-by-element so one bad block preserves siblings and records skipped count in `session.notes`. |
+| T3 run payload | parsed; defaulted with note | `agentprof src/t3.rs` | **Fixed in agentprof 0.9.1** (`research-factory-459`, `research-factory-860`): malformed run payloads default to `unknown` and record their count in `session.notes`. |
+| Codex rollout presence | plain; zstd; missing | `agentprof src/codex.rs`; rule at `agentprof src/detect.rs` | The `transcript-missing` rule matches the state, by design. research-factory-460 summarises repeated warnings. |
+| Codex spawn fixpoint | pass n; stable | `agentprof src/scan.rs` | Each pass parses `source` again. No waste. |
+| Codex turn and `last_ts` | turn open; turn closed at a segment end | `agentprof src/codex.rs` | By design at segment ends; a test pins it. End-of-file branch test: research-factory-498. |
+| Billing mode lookup | matched; not matched | `agentprof src/billing.rs` | No waste. Test `lookup_needs_same_cwd_and_window`. |
 
 The archive shell lexer (`agentprof src/archive.rs:330-827`) was not read; research-factory-498 holds it (section 10).
 
-### 9.2 ireval (0.3.0, fb47fb2)
+### 9.2 ireval (0.3.0)
 
 | Machine | States | Code | Gap and verdict |
 |---|---|---|---|
-| Duplicate policy | `Error` (default); `First` | `ireval src/eval.rs:209-212`; flag at `ireval src/main.rs:289-291`; `check` uses `First` (`main.rs:599`) | By design. Probe: the default run exits 2, `--duplicates first` exits 0, and `check` exits 1 with `run-duplicate-doc`. Test `check_reports_duplicates_in_unjudged_queries`. |
-| Missing-query policy | flag; config; `skip` | `ireval src/main.rs:266-268` | The flag beats the config, which beats `skip`. By design; verified by probe and test `config_supplies_defaults_and_flags_override`. |
-| Config source **(implicit)** | discovered; loaded; not recorded | `discover` (`ireval src/config.rs:62`), `load` (`:74`); `settings_json` (`ireval src/main.rs:316-325`) | The JSON settings do not record the config path. Confirmed: research-factory-461. The `check` severity override (`main.rs:604-609`) has a test, but no test asserts its message text: research-factory-462. |
-| Ties | ranked by score descending, then docid descending | `trec_order` (`ireval src/eval.rs:109-113`); finding `tie-reorders-run` (`eval.rs:490`) | By design (README, named tests). The 5 real runs hold no ties. |
-| Score input | parsed; rejected | `parse_run` (`ireval src/input.rs:161`); NaN check (`input.rs:210`) | A NaN score could panic at `eval.rs:113`. Refuted (probe): the parser rejects it with `score is NaN` and exit 2. |
-| Output path | written; broken pipe | `out` (`ireval src/main.rs:369-379`); broken pipe at `:375` | Refuted (probe): a closed pipe causes no fault. |
+| Duplicate policy | `Error` (default); `First` | `ireval src/eval.rs`; flag at `ireval src/main.rs`; `check` uses `First` | By design. **Fixed in `research-factory-462` (`research-factory-859`):** `tests/cli.rs` now asserts both halves of the `check` duplicate-message rewrite. |
+| Missing-query policy | flag; config; `skip` | `ireval src/main.rs` | The flag beats the config, which beats `skip`. By design. |
+| Config source **(implicit)** | discovered; loaded; not recorded | `discover` (`ireval src/config.rs`), `load`; `settings_json` (`ireval src/main.rs`) | Dropped (`research-factory-461`: effective settings are already recorded in JSON). |
+| Ties | ranked by score descending, then docid descending | `trec_order` (`ireval src/eval.rs`); finding `tie-reorders-run` | By design (README, tests). |
+| Score input | parsed; rejected | `parse_run` (`ireval src/input.rs`); NaN check | Refuted (probe): parser rejects NaN with exit 2. |
+| Output path | written; broken pipe | `out` (`ireval src/main.rs`) | Refuted (probe): closed pipe causes no fault. |
 
 The `score` command is an alias of `eval`; verified by probe and test `score_is_an_alias_of_eval`.
 
-### 9.3 trading (911e485)
+### 9.3 trading (retired per `dotfiles-1213`)
 
 `scripts/archive.py` loads notes (`load_notes`, `trading scripts/archive.py:93`), checks markets (`check_markets`, `:134`), validates (`validate`, `:140`), checks links (`check_links`, `:196`), renders the INDEX (`render`, `:225`) and runs (`main`, `:297`).
 `scripts/archive.py.lock` is a uv lockfile, not runtime state.

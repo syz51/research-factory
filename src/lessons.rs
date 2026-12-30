@@ -577,11 +577,20 @@ fn write_new(path: &Path, text: &str) -> Result<(), String> {
         .map_err(|e| format!("{}: {e}", path.display()))
 }
 
-/// Rewrites an existing lesson through a temporary file and rename.
+/// Acquires an exclusive lock on `<dir>/.lessons.lock` around lesson
+/// read-modify-write operations so concurrent `lab lesson set`/`review` calls
+/// cannot race or lose history entries.
+pub fn lock_dir(dir: &Path) -> Result<std::fs::File, String> {
+    crate::archive::acquire_lock(
+        &dir.join(".lessons.lock"),
+        std::time::Duration::from_secs(30),
+    )
+}
+
+/// Rewrites an existing lesson atomically through a unique temporary file and rename.
 pub fn save(lesson: &Lesson) -> Result<(), String> {
-    let tmp = lesson.path.with_extension("md.tmp");
-    std::fs::write(&tmp, lesson.render()?).map_err(|e| format!("{}: {e}", tmp.display()))?;
-    std::fs::rename(&tmp, &lesson.path).map_err(|e| format!("{}: {e}", lesson.path.display()))
+    let rendered = lesson.render()?;
+    crate::archive::write_atomically(&lesson.path, rendered.as_bytes())
 }
 
 #[cfg(test)]
@@ -948,6 +957,38 @@ mod tests {
         for (doc, want) in cases {
             let err = Lesson::parse(&path, &doc).unwrap_err();
             assert!(err.contains(want), "expected {want:?}, got: {err}");
+        }
+    }
+
+    #[test]
+    fn concurrent_locked_lesson_writes_never_lose_history_or_fail_io() {
+        let dir = tempfile::tempdir().unwrap();
+        create(dir.path(), meta("concurrent-1"), "Body.").unwrap();
+
+        std::thread::scope(|s| {
+            for i in 0..20 {
+                let d = dir.path();
+                s.spawn(move || {
+                    let _guard = lock_dir(d).unwrap();
+                    let mut all = load(d).unwrap();
+                    let lesson = all
+                        .iter_mut()
+                        .find(|l| l.meta.id == "concurrent-1")
+                        .unwrap();
+                    lesson.append_history(&format!("2026-12-30: note-{i}"));
+                    save(lesson).unwrap();
+                });
+            }
+        });
+
+        let all = load(dir.path()).unwrap();
+        let lesson = all.iter().find(|l| l.meta.id == "concurrent-1").unwrap();
+        for i in 0..20 {
+            assert!(
+                lesson.body.contains(&format!("note-{i}")),
+                "lost note-{i} in:\n{}",
+                lesson.body
+            );
         }
     }
 }

@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use std::process::ExitCode;
 
 use super::rules::{Problem, invalid_problem};
-use super::{Record, Spec, Texts, exit, files, gitseal, index, seal_files, unique_refs};
+use super::{Spec, Texts, exit, files, gitseal, index, seal_files, unique_refs};
 use crate::config::{Project, SealMode};
 use crate::finding::Severity;
 
@@ -343,26 +343,6 @@ fn print_other(other: &[Other]) {
     );
 }
 
-/// Checks the front matter and writes the index files, or names where the
-/// indexes print when none is written. false when front matter is invalid.
-fn refresh_indexes(spec: &Spec, records: &[Record]) -> Result<bool, String> {
-    if spec.cfg.write_indexes {
-        return super::write_indexes(spec, records);
-    }
-    let invalid: Vec<Problem> = records.iter().filter_map(invalid_problem).collect();
-    for p in &invalid {
-        println!("{}", p.text());
-        println!("  fix: correct the front matter at the line shown");
-    }
-    if invalid.is_empty() {
-        println!(
-            "indexes: none written (`write_indexes = false`); print one with \
-             `lab archive index --print <name>`"
-        );
-    }
-    Ok(invalid.is_empty())
-}
-
 /// `lab archive done`.
 pub fn done(project: &Project) -> Result<ExitCode, String> {
     let spec = Spec::new(project)?;
@@ -373,7 +353,7 @@ pub fn done(project: &Project) -> Result<ExitCode, String> {
     let mut found = spec.walk(&[&spec.sealed])?;
     let sealed = found.pop().unwrap_or_default();
     let records = spec.records(&found, &mut Texts::new())?;
-    if !refresh_indexes(&spec, &records)? {
+    if !super::refresh_indexes(&spec, &records)? {
         return stop("written", "Correct the front matter above");
     }
     if spec.cfg.seal == SealMode::Manifest && !seal_files(&spec, &sealed)? {

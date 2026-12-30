@@ -1,6 +1,10 @@
 # Shared interfaces
 
-The research factory is a set of small, independent Rust CLIs. They share only the contracts below: one project config file, one finding format, and one reference-registry format. Every tool must work alone; none links another tool's crate.
+The research factory is a set of small, independent Rust CLIs. Every binary works standalone on the command line, and tools exchange data through the shared file and JSONL contracts below (`research.toml`, `rf.finding/1`, `rf.reference/1`, etc.).
+
+**Shared `claimcheck` library contract:** As the single exception to binary-only coupling, `claimcheck` also exposes a public Rust library API (`src/lib.rs`) pinned by git revision in two sibling crates so verification logic and character tables stay single-sourced:
+- `papers` links `claimcheck` (`>= 0.17.1`, modules `normalize`, `numbers`, `source::IndexedText`) so `papers card` checks every generated card item's verbatim quote and numeric claims with the exact same rules `claimcheck check` enforces.
+- `lab` (`research-factory`) links `claimcheck` (`script::fold`) so `lab search`'s `lab_han` tokenizer single-sources Traditional→Simplified Han folding from `claimcheck`'s `data/opencc/TSCharacters.txt` instead of keeping a second copy of the OpenCC table.
 
 Version every record with a `schema` field. A reader rejects a major version it does not know and ignores unknown fields.
 
@@ -96,7 +100,7 @@ A card that keeps under 80% of its items is not stored. A card is stale when `te
 - A result of `search`, `refs` or `cited-by` that the archive (registry or notes) holds starts with the line `seen: key <key>` (several keys: `seen: key <key>, key <key>`, in key order). It matches by DOI, arXiv id, OpenAlex id, URL or normalised title. With `--json` each result has a `seen` array of keys.
 - When `papers refs` reads a registered paper's local text (since papers 0.22.0; given `--key <KEY>`, a positional registry key, `--source local`, or when both OpenAlex and Semantic Scholar return no references), it reads the text's `rf.paper-structure/1` sidecar (building and writing it first when missing or stale). Each entry uses the id `local:<path>:<first>-<last>` (or `local:<path>:<line>` for a single line), carries the same `seen:` line / `seen` JSON array, and reports `from local text (<path>, lines <first>-<last>, <split> split)` on stderr and `source: "local"` in the search log. When no references are found, the error or empty summary names the local text fallback.
 - Since papers 0.24.0, when OpenAlex answers 200 with 0 references or 0 citing works and the Semantic Scholar fallback cannot run (no DOI or arXiv id) or has no record of the paper (404), `papers refs` (if no local text fallback supplies references) and `papers cited-by` print the 0-count summary on stderr naming the skipped or missing fallback (for example `Semantic Scholar not tried: no DOI or arXiv id`) and exit 0. When no source has a record of the work or any request fails, both commands still exit 2.
-- When the search log holds the same search (same source and normalised query; for arXiv also `--category` and `--since`, for the others `--since`), `search` prints on stderr before it searches: `papers: searched before: last run <RFC 3339 time>, <n> results (<m> runs of this <source> query in <log path>)`. The search still runs.
+- When the search log (`<state_dir>/papers/search.jsonl`, schema `rf.papers-search/1` since `papers` 0.25.0 — distinct from `lab search --json`'s `rf.search/1`, with backward-compatible read support in `papers` for legacy `rf.search/1` lines emitted before 0.25.0) holds the same search (same source and normalised query; for arXiv also `--category` and `--since`, for the others `--since`), `search` prints on stderr before it searches: `papers: searched before: last run <RFC 3339 time>, <n> results (<m> runs of this <source> query in <log path>)`. The search still runs.
 
 **Paper structure: `rf.paper-structure/1`** (papers 0.4.0). `papers structure <key|path>…` and `papers structure --all` write one sidecar for each text. `papers read` writes it too, for the text it saves or finds unchanged in `--out`, and prints `structure: <path>` before the manifest line; when a registered paper's recorded text answers the run, `read` writes no sidecar and prints no such line, and a sidecar it cannot write is reported on stderr without failing `read`. The sidecar lies beside the text, named the text's file name plus `.structure.json` (`sources/text/87.txt.structure.json`), for every text of an entry. `papers` never changes the text.
 
@@ -232,7 +236,7 @@ It checks every Markdown file that `lab archive check` scans (an index's records
 
 ### Search: `[lab.search]` and `rf.search/1`
 
-`lab search` (since lab 0.11.0, whose older versions reject the `[lab.search]` table) needs `[lab.archive]` and no other configuration. Every key of `[lab.search]` is optional:
+`lab search --json` owns the `rf.search/1` schema (distinct from `papers`'s `.research/papers/search.jsonl` log, which emits `rf.papers-search/1` since `papers` 0.25.0). `lab search` (since lab 0.11.0, whose older versions reject the `[lab.search]` table) needs `[lab.archive]` and no other configuration. Every key of `[lab.search]` is optional:
 
 ```toml
 [lab.search]

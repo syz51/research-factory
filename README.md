@@ -13,7 +13,7 @@ This repository holds the shared contracts, the `lab` CLI that ties the tools to
 | [`agentprof`](https://github.com/syz51/agentprof) | Profiles Antigravity, Orca, T3, Claude Code, and Codex agent sessions: tokens, cost, time, failures, and wasteful or risky patterns |
 | `lab` (here) | Runs every checker, keeps findings, turns recurring problems into lessons, briefs each new session, and indexes, seals, searches, and checks the research archive |
 
-The tools agree on three formats in [docs/interfaces.md](docs/interfaces.md): one `research.toml` per project, findings as `rf.finding/1` JSON Lines, and the reference registry as `rf.reference/1` JSON Lines. None of them links another's code.
+The tools agree on three formats in [docs/interfaces.md](docs/interfaces.md): one `research.toml` per project, findings as `rf.finding/1` JSON Lines, and the reference registry as `rf.reference/1` JSON Lines. Every binary works standalone; `claimcheck` is the single shared library crate (linked by `papers` for card quote/number verification and by `lab` for OpenCC Han folding).
 
 ## Install `lab`
 
