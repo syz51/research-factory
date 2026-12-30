@@ -80,7 +80,7 @@ Full flags, evaluation statistics, replay, worktree, archive, and search semanti
 ```yaml
 - name: Run lab quality gate
   run: |
-    version="0.29.0"
+    version="0.29.1"
     archive="research-factory-${version}-x86_64-unknown-linux-gnu.tar.gz"
     mkdir -p "$RUNNER_TEMP/lab"
     curl -fsSL -o "$RUNNER_TEMP/lab/${archive}" "https://github.com/syz51/research-factory/releases/download/v${version}/${archive}"
@@ -94,7 +94,7 @@ Full flags, evaluation statistics, replay, worktree, archive, and search semanti
 - **CLI & contracts:**
   - [docs/lab-reference.md](docs/lab-reference.md) — full `lab` subcommand reference, flags, evaluation, replay, worktrees, and lesson format
   - [docs/interfaces.md](docs/interfaces.md) — `research.toml`, `rf.finding/1`, `rf.reference/1`, archive model 2, search, and evaluation schemas
-  - [CHANGELOG.md](CHANGELOG.md) — release history (`0.1.0` – `0.29.0`)
+  - [CHANGELOG.md](CHANGELOG.md) — release history (`0.1.0` – `0.29.1`)
 - **Method & architecture:**
   - [docs/factory.md](docs/factory.md) — how the tools, learning loop, and archive fit together
   - [docs/accuracy.md](docs/accuracy.md) — accuracy method and published evidence behind each check
