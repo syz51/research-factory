@@ -326,21 +326,26 @@ fn clean_antigravity_text(raw: &str) -> Option<String> {
         }
     }
 
-    // 2. Unwrap T3 instruction envelopes (`<t3_code_instructions>` or
-    //    `<t3_code_orchestration_instructions>` followed by `<user_request>...</user_request>`).
-    for (open, close) in [
-        ("<t3_code_instructions>", "</t3_code_instructions>"),
-        (
-            "<t3_code_orchestration_instructions>",
-            "</t3_code_orchestration_instructions>",
-        ),
-    ] {
-        if let Some(rest) = s.strip_prefix(open) {
-            let close_pos = rest.find(close)?;
-            let after_close = rest[close_pos + close.len()..].trim_start();
-            let req_rest = after_close.strip_prefix("<user_request>")?;
-            let req_end = req_rest.rfind("</user_request>")?;
-            s = req_rest[..req_end].trim();
+    // 2. Strip leading T3 instruction envelopes (`<t3_code_instructions>` and/or
+    //    `<t3_code_orchestration_instructions>`, which may be chained), then
+    //    unwrap an optional `<user_request>...</user_request>` envelope.
+    loop {
+        let mut stripped = false;
+        for (open, close) in [
+            ("<t3_code_instructions>", "</t3_code_instructions>"),
+            (
+                "<t3_code_orchestration_instructions>",
+                "</t3_code_orchestration_instructions>",
+            ),
+        ] {
+            if let Some(rest) = s.strip_prefix(open) {
+                let close_pos = rest.find(close)?;
+                s = rest[close_pos + close.len()..].trim();
+                stripped = true;
+                break;
+            }
+        }
+        if !stripped {
             break;
         }
     }
@@ -1074,6 +1079,77 @@ mod tests {
             }))
             .as_deref(),
             Some("Why does <t3_code_instructions> show up in chat?")
+        );
+    }
+
+    #[test]
+    fn clean_antigravity_text_strips_chained_t3_instruction_envelopes() {
+        // Stacked <t3_code_instructions> + <t3_code_orchestration_instructions> + <user_request>.
+        assert_eq!(
+            clean_antigravity_text(
+                "<USER_REQUEST>\n\
+                 <t3_code_instructions>\nInteraction mode rules.\n</t3_code_instructions>\n\n\
+                 <t3_code_orchestration_instructions>\nOrchestration rules.\n</t3_code_orchestration_instructions>\n\n\
+                 <user_request>\nAudit the FinQA restatement table.\n</user_request>\
+                 <runtime_info>In case you're asked: you are running in T3 Code.</runtime_info>\n\
+                 </USER_REQUEST>\n<ADDITIONAL_METADATA>\ntime\n</ADDITIONAL_METADATA>"
+            )
+            .as_deref(),
+            Some("Audit the FinQA restatement table.")
+        );
+        // Reversed stacking order without outer <USER_REQUEST> (e.g. ACP / turn items).
+        assert_eq!(
+            clean_antigravity_text(
+                "<t3_code_orchestration_instructions>Orch rules</t3_code_orchestration_instructions>\n\
+                 <t3_code_instructions>Code rules</t3_code_instructions>\n\
+                 <user_request>\nCompare dense and BM25 recall.\n</user_request>"
+            )
+            .as_deref(),
+            Some("Compare dense and BM25 recall.")
+        );
+        // Instruction block followed by bare text (no <user_request> wrapper).
+        assert_eq!(
+            clean_antigravity_text(
+                "<USER_REQUEST>\n\
+                 <t3_code_instructions>Interaction rules</t3_code_instructions>\n\n\
+                 Explain why bitemporal recall improved.\n\
+                 <runtime_info>In case you're asked: you are running in T3 Code.</runtime_info>\n\
+                 </USER_REQUEST>"
+            )
+            .as_deref(),
+            Some("Explain why bitemporal recall improved.")
+        );
+        // Stacked instruction blocks followed by bare text without <user_request>.
+        assert_eq!(
+            clean_antigravity_text(
+                "<t3_code_instructions>Code rules</t3_code_instructions>\n\
+                 <t3_code_orchestration_instructions>Orch rules</t3_code_orchestration_instructions>\n\n\
+                 Check the EDINET footnote parser."
+            )
+            .as_deref(),
+            Some("Check the EDINET footnote parser.")
+        );
+        // Truncated inside T3 instruction boilerplate without closing tag returns None.
+        assert!(
+            clean_antigravity_text(
+                "<t3_code_instructions>\n## T3 Code interaction mode: Default..."
+            )
+            .is_none()
+        );
+        assert!(
+            clean_antigravity_text(
+                "<t3_code_orchestration_instructions>\n## Orchestration rules truncated..."
+            )
+            .is_none()
+        );
+        assert!(
+            clean_antigravity_text(
+                "<USER_REQUEST>\n\
+                 <t3_code_instructions>Code rules</t3_code_instructions>\n\
+                 <t3_code_orchestration_instructions>Truncated orchestration boilerplate...\n\
+                 </USER_REQUEST>"
+            )
+            .is_none()
         );
     }
 
