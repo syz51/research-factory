@@ -22,8 +22,8 @@ const MESSAGE_CHARS: usize = 8000;
 
 /// How a session's user messages are stored on disk.
 enum SessionSource {
-    /// One or more JSONL transcript segment files (`transcript.status == "present"`),
-    /// ordered oldest-first.
+    /// One or more plain-JSONL transcript segment files
+    /// (`transcript.status` is `"present"` or `"incomplete"`), ordered oldest-first.
     Transcript { segments: Vec<PathBuf> },
     /// T3's `orchestration_v2_projection_turn_items` table in `statev2.sqlite`
     /// (`transcript.status == "turn-items"`), keyed by `t3_thread_id`.
@@ -37,6 +37,14 @@ pub struct SessionDoc {
     /// The transcript path as the session list gives it.
     listed: String,
     source: SessionSource,
+}
+
+/// Returns true for zstd-compressed transcript segments (e.g. `.jsonl.zst`),
+/// which `lab` skips because it does not link `zstd`.
+fn is_zst_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("zst"))
 }
 
 /// The sibling `transcript_full.jsonl` beside a compact Antigravity
@@ -103,7 +111,7 @@ pub fn list_sessions(ctx: &Context, resolver: &mut Resolver) -> Result<Listing, 
             continue;
         };
         let (listed, stamp, source) = match s("/transcript/status").as_deref() {
-            Some("present") => {
+            Some(status @ ("present" | "incomplete")) => {
                 let raw_segments: Vec<String> = v
                     .pointer("/transcript/segments")
                     .and_then(Value::as_array)
@@ -115,21 +123,52 @@ pub fn list_sessions(ctx: &Context, resolver: &mut Resolver) -> Result<Listing, 
                             .collect()
                     })
                     .unwrap_or_default();
-                let Some(listed) = s("/transcript/path")
-                    .filter(|p| !p.is_empty())
-                    .or_else(|| raw_segments.last().cloned())
-                else {
-                    continue;
-                };
-                let segments: Vec<PathBuf> = if raw_segments.is_empty() {
-                    vec![crate::config::expand_home(&listed)]
+                let transcript_path = s("/transcript/path").filter(|p| !p.is_empty());
+                let plain_entries: Vec<(String, PathBuf)> = if raw_segments.is_empty() {
+                    transcript_path
+                        .iter()
+                        .filter(|p| !is_zst_path(Path::new(p)))
+                        .map(|p| (p.clone(), crate::config::expand_home(p)))
+                        .collect()
                 } else {
                     raw_segments
-                        .iter()
-                        .map(|p| crate::config::expand_home(p))
+                        .into_iter()
+                        .filter(|p| !is_zst_path(Path::new(p)))
+                        .map(|p| {
+                            let expanded = crate::config::expand_home(&p);
+                            (p, expanded)
+                        })
                         .collect()
                 };
+                let segments: Vec<PathBuf> =
+                    plain_entries.iter().map(|(_, path)| path.clone()).collect();
                 let Some(stamp) = transcript_segments_stamp(&segments) else {
+                    continue;
+                };
+                let last_surviving = || {
+                    plain_entries
+                        .iter()
+                        .rev()
+                        .find(|(_, path)| path.is_file())
+                        .map(|(raw, _)| raw.clone())
+                };
+                let listed = if status == "incomplete" {
+                    transcript_path
+                        .as_deref()
+                        .filter(|p| {
+                            !is_zst_path(Path::new(p)) && crate::config::expand_home(p).is_file()
+                        })
+                        .map(String::from)
+                        .or_else(last_surviving)
+                        .or(transcript_path)
+                } else {
+                    transcript_path
+                        .filter(|p| !is_zst_path(Path::new(p)))
+                        .or_else(last_surviving)
+                };
+                let Some(listed) =
+                    listed.or_else(|| plain_entries.last().map(|(raw, _)| raw.clone()))
+                else {
                     continue;
                 };
                 (listed, stamp, SessionSource::Transcript { segments })
@@ -729,6 +768,9 @@ pub fn load_session(s: &SessionDoc) -> Result<Option<Loaded>, String> {
     let mut any_read = false;
     let mut line_offset = 0usize;
     for seg in segments {
+        if is_zst_path(seg) {
+            continue;
+        }
         let bytes = match std::fs::read(seg) {
             Ok(b) => b,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
@@ -1832,6 +1874,374 @@ mod tests {
             .unwrap()
             .stamp;
         assert_ne!(acp_stamp_after, &acp_stamp_before);
+    }
+
+    #[test]
+    fn incomplete_codex_session_indexes_surviving_segments_and_anchors_last_surviving() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(
+            root.join("research.toml"),
+            "[project]\nname = \"demo\"\n\n[lab]\nagent_sessions = \"sessions.jsonl\"\n\n[lab.archive]\nlinks = []\n",
+        )
+        .unwrap();
+
+        let seg1 = root.join("rollout-codex-1.jsonl");
+        let seg2 = root.join("rollout-codex-2.jsonl");
+        let missing_newest = root.join("rollout-codex-3.jsonl");
+        let missing_mid = root.join("rollout-codex-missing-mid.jsonl");
+        std::fs::write(
+            &seg1,
+            [
+                json!({
+                    "type": "response_item",
+                    "payload": {
+                        "type": "message",
+                        "role": "user",
+                        "content": [{"type": "input_text", "text": "Earlier Codex segment question on FinQA."}]
+                    }
+                })
+                .to_string(),
+                json!({
+                    "type": "response_item",
+                    "payload": {
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": "Ignored assistant reply."}]
+                    }
+                })
+                .to_string(),
+            ]
+            .join("\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            &seg2,
+            json!({
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "Second surviving Codex segment on EDINET."}]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        std::fs::write(
+            root.join("sessions.jsonl"),
+            [
+                json!({
+                    "source": "codex",
+                    "id": "codex-incomplete-multi",
+                    "title": "Incomplete Codex session",
+                    "start": "2026-12-29T02:00:00Z",
+                    "transcript": {
+                        "status": "incomplete",
+                        "path": missing_newest.to_string_lossy(),
+                        "segments": [
+                            seg1.to_string_lossy(),
+                            seg2.to_string_lossy()
+                        ]
+                    }
+                })
+                .to_string(),
+                json!({
+                    "source": "codex",
+                    "id": "codex-incomplete-trailing-missing",
+                    "title": "Incomplete Codex with missing tail in segments",
+                    "start": "2026-12-29T03:00:00Z",
+                    "transcript": {
+                        "status": "incomplete",
+                        "path": missing_newest.to_string_lossy(),
+                        "segments": [
+                            seg1.to_string_lossy(),
+                            missing_mid.to_string_lossy()
+                        ]
+                    }
+                })
+                .to_string(),
+                json!({
+                    "source": "codex",
+                    "id": "codex-incomplete-all-missing",
+                    "title": "Unreadable incomplete Codex session",
+                    "start": "2026-12-29T04:00:00Z",
+                    "transcript": {
+                        "status": "incomplete",
+                        "path": missing_newest.to_string_lossy(),
+                        "segments": [missing_mid.to_string_lossy()]
+                    }
+                })
+                .to_string(),
+            ]
+            .join("\n"),
+        )
+        .unwrap();
+
+        let project = crate::config::Project::discover(root, None).unwrap();
+        let ctx = Context::new(&project, vec![Scope::Sessions]).unwrap();
+        let listing = list_sessions(&ctx, &mut Resolver::new(root).unwrap()).unwrap();
+        assert_eq!(listing.docs.len(), 2);
+
+        let multi_doc = listing
+            .docs
+            .iter()
+            .find(|d| d.key == "session:codex:codex-incomplete-multi")
+            .unwrap();
+        assert_eq!(
+            multi_doc.stamp,
+            format!(
+                "{}|{}",
+                file_stamp(&seg1).unwrap(),
+                file_stamp(&seg2).unwrap()
+            )
+        );
+        let What::Session(multi_session) = &multi_doc.what else {
+            panic!("expected session doc");
+        };
+        let multi_loaded = load_session(multi_session).unwrap().unwrap();
+        assert_eq!(
+            multi_loaded.row.anchor.as_deref(),
+            Some(seg2.to_string_lossy().as_ref())
+        );
+        let multi_seen: Vec<(usize, &str)> = multi_loaded
+            .units
+            .iter()
+            .map(|u| (u.start, u.body.as_str()))
+            .collect();
+        assert_eq!(
+            multi_seen,
+            [
+                (1, "Earlier Codex segment question on FinQA."),
+                (3, "Second surviving Codex segment on EDINET."),
+            ]
+        );
+
+        let tail_doc = listing
+            .docs
+            .iter()
+            .find(|d| d.key == "session:codex:codex-incomplete-trailing-missing")
+            .unwrap();
+        assert_eq!(
+            tail_doc.stamp,
+            format!("{}|missing", file_stamp(&seg1).unwrap())
+        );
+        let What::Session(tail_session) = &tail_doc.what else {
+            panic!("expected session doc");
+        };
+        let tail_loaded = load_session(tail_session).unwrap().unwrap();
+        assert_eq!(
+            tail_loaded.row.anchor.as_deref(),
+            Some(seg1.to_string_lossy().as_ref())
+        );
+        let tail_seen: Vec<(usize, &str)> = tail_loaded
+            .units
+            .iter()
+            .map(|u| (u.start, u.body.as_str()))
+            .collect();
+        assert_eq!(tail_seen, [(1, "Earlier Codex segment question on FinQA.")]);
+    }
+
+    #[test]
+    fn zst_segments_are_skipped_without_stamping_or_corrupting_line_offsets() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(
+            root.join("research.toml"),
+            "[project]\nname = \"demo\"\n\n[lab]\nagent_sessions = \"sessions.jsonl\"\n\n[lab.archive]\nlinks = []\n",
+        )
+        .unwrap();
+
+        let zst_seg = root.join("rollout-codex-1.jsonl.zst");
+        let upper_zst_seg = root.join("rollout-codex-2.JSONL.ZST");
+        let plain_seg = root.join("rollout-codex-3.jsonl");
+        let missing_seg = root.join("rollout-codex-4.jsonl");
+        // Binary payloads containing embedded 0x0a bytes that would shift
+        // line_offset if ever decoded as UTF-8.
+        std::fs::write(
+            &zst_seg,
+            b"\x28\xb5\x2f\xfd\x00\nfake-line-1\nfake-line-2\n\xff\n",
+        )
+        .unwrap();
+        std::fs::write(&upper_zst_seg, b"\x28\xb5\x2f\xfd\nmore-binary\nlines\n").unwrap();
+        std::fs::write(
+            &plain_seg,
+            [
+                json!({
+                    "type": "response_item",
+                    "payload": {
+                        "type": "message",
+                        "role": "user",
+                        "content": [{"type": "input_text", "text": "Plain JSONL prompt after archived zst segment."}]
+                    }
+                })
+                .to_string(),
+                json!({
+                    "type": "response_item",
+                    "payload": {
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": "Ignored assistant reply."}]
+                    }
+                })
+                .to_string(),
+                json!({
+                    "type": "response_item",
+                    "payload": {
+                        "type": "message",
+                        "role": "user",
+                        "content": [{"type": "input_text", "text": "Second plain JSONL prompt at line three."}]
+                    }
+                })
+                .to_string(),
+            ]
+            .join("\n"),
+        )
+        .unwrap();
+
+        std::fs::write(
+            root.join("sessions.jsonl"),
+            [
+                json!({
+                    "source": "codex",
+                    "id": "codex-zst-and-plain",
+                    "title": "Mixed zst and plain Codex session",
+                    "start": "2026-12-29T05:00:00Z",
+                    "transcript": {
+                        "status": "present",
+                        "path": plain_seg.to_string_lossy(),
+                        "segments": [
+                            zst_seg.to_string_lossy(),
+                            upper_zst_seg.to_string_lossy(),
+                            plain_seg.to_string_lossy()
+                        ]
+                    }
+                })
+                .to_string(),
+                json!({
+                    "source": "codex",
+                    "id": "codex-incomplete-zst-and-plain",
+                    "title": "Incomplete mixed zst and plain Codex session",
+                    "start": "2026-12-29T05:30:00Z",
+                    "transcript": {
+                        "status": "incomplete",
+                        "path": missing_seg.to_string_lossy(),
+                        "segments": [
+                            zst_seg.to_string_lossy(),
+                            plain_seg.to_string_lossy(),
+                            upper_zst_seg.to_string_lossy()
+                        ]
+                    }
+                })
+                .to_string(),
+                json!({
+                    "source": "codex",
+                    "id": "codex-only-zst-segments",
+                    "title": "Only zst segments",
+                    "start": "2026-12-29T06:00:00Z",
+                    "transcript": {
+                        "status": "present",
+                        "path": zst_seg.to_string_lossy(),
+                        "segments": [zst_seg.to_string_lossy()]
+                    }
+                })
+                .to_string(),
+                json!({
+                    "source": "codex",
+                    "id": "codex-only-zst-path",
+                    "title": "Single zst transcript path",
+                    "start": "2026-12-29T06:30:00Z",
+                    "transcript": {
+                        "status": "present",
+                        "path": upper_zst_seg.to_string_lossy()
+                    }
+                })
+                .to_string(),
+                json!({
+                    "source": "codex",
+                    "id": "codex-incomplete-only-zst",
+                    "title": "Incomplete with only zst segment",
+                    "start": "2026-12-29T07:00:00Z",
+                    "transcript": {
+                        "status": "incomplete",
+                        "path": missing_seg.to_string_lossy(),
+                        "segments": [upper_zst_seg.to_string_lossy()]
+                    }
+                })
+                .to_string(),
+            ]
+            .join("\n"),
+        )
+        .unwrap();
+
+        let project = crate::config::Project::discover(root, None).unwrap();
+        let ctx = Context::new(&project, vec![Scope::Sessions]).unwrap();
+        let listing = list_sessions(&ctx, &mut Resolver::new(root).unwrap()).unwrap();
+        assert_eq!(listing.docs.len(), 2);
+
+        let expected_stamp = file_stamp(&plain_seg).unwrap();
+        for key in [
+            "session:codex:codex-zst-and-plain",
+            "session:codex:codex-incomplete-zst-and-plain",
+        ] {
+            let doc = listing.docs.iter().find(|d| d.key == key).unwrap();
+            assert_eq!(doc.stamp, expected_stamp);
+            let What::Session(session) = &doc.what else {
+                panic!("expected session doc");
+            };
+            let loaded = load_session(session).unwrap().unwrap();
+            assert_eq!(
+                loaded.row.anchor.as_deref(),
+                Some(plain_seg.to_string_lossy().as_ref())
+            );
+            let seen: Vec<(usize, &str)> = loaded
+                .units
+                .iter()
+                .map(|u| (u.start, u.body.as_str()))
+                .collect();
+            assert_eq!(
+                seen,
+                [
+                    (1, "Plain JSONL prompt after archived zst segment."),
+                    (3, "Second plain JSONL prompt at line three."),
+                ]
+            );
+        }
+
+        // Changing a skipped .zst file does not alter the session stamp.
+        std::fs::write(&zst_seg, b"\x28\xb5\x2f\xfd\x00\nchanged\n").unwrap();
+        let listing_after = list_sessions(&ctx, &mut Resolver::new(root).unwrap()).unwrap();
+        let stamp_after = &listing_after
+            .docs
+            .iter()
+            .find(|d| d.key == "session:codex:codex-zst-and-plain")
+            .unwrap()
+            .stamp;
+        assert_eq!(stamp_after, &expected_stamp);
+
+        // Defense in depth: load_session itself skips .zst segments cleanly.
+        let direct = SessionDoc {
+            title: Some("Direct zst test".into()),
+            start: Some("2026-12-29T08:00:00Z".into()),
+            listed: plain_seg.to_string_lossy().into_owned(),
+            source: SessionSource::Transcript {
+                segments: vec![zst_seg, upper_zst_seg, plain_seg],
+            },
+        };
+        let direct_loaded = load_session(&direct).unwrap().unwrap();
+        let direct_seen: Vec<(usize, &str)> = direct_loaded
+            .units
+            .iter()
+            .map(|u| (u.start, u.body.as_str()))
+            .collect();
+        assert_eq!(
+            direct_seen,
+            [
+                (1, "Plain JSONL prompt after archived zst segment."),
+                (3, "Second plain JSONL prompt at line three."),
+            ]
+        );
     }
 
     #[test]
