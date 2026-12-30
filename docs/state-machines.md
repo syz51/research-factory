@@ -233,7 +233,7 @@ thesaurus entry: active ─► retired (no query used it in the review window)
 Rejections are stored. Without that state, the same alias returns at each retro. This is the main implicit machine of the learning loop.
 Decisions persist in `<state_dir>/lab/retro.json` (`src/search/learn.rs:27`).
 
-Fixed in lab 0.29.1 (`research-factory-419`, `research-factory-856`): `Decisions::accept`/`reject`/`dismiss` now take a bounded exclusive lock on `retro.json.lock` around load-modify-save, and `thesaurus::append`/`retire` take a bounded exclusive lock on `<thesaurus>.lock` (with unique per-call temp filenames in `write_atomically`).
+Fixed in lab 0.29.1 (`research-factory-419`, `research-factory-856`): `Decisions::accept`/`reject`/`dismiss` now take a bounded exclusive lock on `retro.json.lock` around load-modify-save, and `thesaurus::append`/`retire` take a bounded exclusive lock (`<state_dir>/lab/thesaurus.lock` for project-local thesaurus files, or a path-hashed lock in `$TMPDIR` for shared external files) with unique per-call temp filenames in `write_atomically`.
 
 ### 3.5 Model loading in `lab mcp` (retired)
 
@@ -422,7 +422,7 @@ States (`src/lessons.rs:27`): `observed`, `proposed`, `adopted`, `verified`, `re
 
 Gaps:
 
-- Concurrent lesson writes (`research-factory-437`): **Fixed in lab 0.29.1** (`research-factory-856`) — `lab lesson set` and `review` take a bounded lock on `<lessons_dir>/.lessons.lock`, and `lessons::save` writes through a unique temporary filename via `archive::write_atomically`.
+- Concurrent lesson writes (`research-factory-437`): **Fixed in lab 0.29.1** (`research-factory-856`) — `lab lesson set` and `review` take a bounded lock on `<state_dir>/lab/lessons.lock`, and `lessons::save` writes through a unique temporary filename via `archive::write_atomically`.
 - A hand edit can move a lesson from observed to verified without a History line; `load` checks field shape only. Confirmed by probe. By design: git history records the edit. No task.
 
 ### 5.2 Loop run
@@ -449,7 +449,7 @@ Gaps:
 |---|---|---|
 | Signal kind | fixed list | None |
 | Send state (`src/signals.rs:475`, `plan` `:565`) | pending (`new`, `repeat`, `reopened`), sent, resolved | A notice still pending when its signal resolves is dropped and reported (`unsent`). A signal never sent that comes back is `new`. Fixed by 217. A signal whose detail does not change is never sent again, even when its task was closed while the condition stays. Confirmed (probe; test `dedupe_sends_new_changed_and_reopened_signals_once`): research-factory-439. |
-| Board task for a signal | none, filed, repeated | `signals.json` keeps the task id that `board-notify.sh` returns as `ref`; repeats go to that task while it is open. Fixed by 217. `board-notify.sh` does not look up an open task by signal id before `board add`, so a resend after a crash or timeout files a duplicate (5.2, research-factory-435). |
+| Board task for a signal | none, filed, repeated | `signals.json` keeps the task id that `board-notify.sh` returns as `ref`; repeats go to that task while it is open. Fixed by 217 and `research-factory-435` (lab 0.29.0: `signals.json` persists after each send and `board-notify.sh` deduplicates open tasks by signal id). |
 
 ### 5.4 Evaluation
 
@@ -581,18 +581,18 @@ Rows 21, 24, 30 and 31 describe machines outside the research-factory-414 audit 
 | 3 | Numbered id reservation | 2.2 | Fixed by research-factory-207. Lock with no time limit: research-factory-430. Silent reset of a reserved-ids file: research-factory-431. |
 | 4 | Follow-up folder metadata | 2.2 | Fixed by research-factory-189, research-factory-193. |
 | 5 | Generated index freshness | 2.4 | Fixed (removed) by research-factory-207, research-factory-208. |
-| 6 | Record completion | 2.5 | Fixed by research-factory-207. `update` skips the front-matter check with `write_indexes = false`: research-factory-426. Duplicate-record check hides a git failure: research-factory-493. |
+| 6 | Record completion | 2.5 | Fixed by research-factory-207; `update` front-matter check with `write_indexes = false` fixed in lab 0.29.1 (research-factory-426, research-factory-856). Duplicate-record check hides a git failure: research-factory-493. |
 | 7 | Topic page current or historical | 2.6 | Fixed by research-factory-189, research-factory-193. |
 | 8 | Entry page freshness | 2.6 | Fixed by research-factory-193. |
 | 9 | Open question | 2.6 | Moved to the board by research-factory-208. |
 | 10 | Search index and its stages | 3.1 | Built by research-factory-187. Temporary file after a kill: research-factory-416. No test of the budget stop: research-factory-417. Silent rebuild on an open error: refuted (probe). Document drift (`failed` stage, integrity check, vectors) fixed in research-factory-414. |
 | 11 | Degraded query | 3.3 | Built by research-factory-187, research-factory-192. MCP tools drop notices: research-factory-418. Notes walk through ignored folders: research-factory-424. `files` scope loses the notes notices: refuted (probe). One notes walk for `notes` and `files`: fixed in research-factory-414. |
-| 12 | Missed query and rejected alias | 3.4 | Built by research-factory-205. Parallel writers lose retro decisions and thesaurus lines: research-factory-419. |
-| 13 | Paper lifecycle | 4.1 | Built by research-factory-188, research-factory-198, research-factory-213, research-factory-191. Gaps: research-factory-467, research-factory-468, research-factory-469, research-factory-470, research-factory-473, research-factory-474, research-factory-475. 17 null-depth entries: claim refuted as a gap (registry check, 0 depth findings). |
+| 12 | Missed query and rejected alias | 3.4 | Built by research-factory-205. Parallel writer locking fixed in lab 0.29.1 (research-factory-419, research-factory-856). |
+| 13 | Paper lifecycle | 4.1 | Built by research-factory-188, research-factory-198, research-factory-213, research-factory-191. Fixed in papers 0.25.0: research-factory-468, research-factory-469, `rf.papers-search/1` (research-factory-858). Dropped: research-factory-473, research-factory-475. Open: research-factory-467, research-factory-470, research-factory-474. 17 null-depth entries: claim refuted as a gap (registry check, 0 depth findings). |
 | 14 | Stale derivative | 4.1, 7.4 | Built by research-factory-198, research-factory-213, research-factory-191. papers skips unreadable inputs: held by research-factory-495. lab prints its check errors only on stderr: research-factory-494. |
 | 15 | Seen index | 4.3 | Fixed by research-factory-188 for registered papers. A DOI held only by a skipped invalid note gives "not seen": research-factory-466. |
-| 16 | Run record placeholder, import pairing | 4.5 | Placeholder explicit since prov 0.1.0. Filled `complete` state added by research-factory-231 (prov 0.1.2, a8f3c59). 0-byte record after a kill: research-factory-444. No exit from `incomplete`: research-factory-445. Path without hash not reported: research-factory-448. No fsync before rename: research-factory-449. |
-| 17 | Board task for a signal | 5.3 | Fixed by research-factory-217 (lab 0.17.0). Duplicate task on a resend after a crash or timeout: research-factory-435. No resend after the task closed while the condition stays: research-factory-439. |
+| 16 | Run record placeholder, import pairing | 4.5 | Placeholder explicit since prov 0.1.0. Filled `complete` state added by research-factory-231 (prov 0.1.2, a8f3c59). Fixed in prov 0.1.7 (research-factory-861): `.partial` placeholder staging (research-factory-444) and `record-without-hash` reporting (research-factory-448). Open: no exit from `incomplete` (research-factory-445), fsync decision (research-factory-449). |
+| 17 | Board task for a signal | 5.3 | Fixed by research-factory-217 (lab 0.17.0) and research-factory-435 (lab 0.29.0: per-send persistence and open-task dedup). No resend after the task closed while the condition stays: research-factory-439. |
 | 18 | Retro candidate dismissal | 5.7 | Fixed by research-factory-205; test `a_dismissed_candidate_does_not_return`. |
 | 19 | Rule lifecycle | 5.8 | Fixed by research-factory-232. |
 | 20 | Session order | 5.9 | Fixed by research-factory-207, research-factory-208. |
@@ -609,30 +609,30 @@ Rows 21, 24, 30 and 31 describe machines outside the research-factory-414 audit 
 | 31 | Test-set judgment pin | 7.3 | Fixed by research-factory-245, research-factory-340, research-factory-341. |
 | 32 | Board export cache | 3.6 | Built by research-factory-345. Foreground lock wait with no limit: research-factory-420. Corrupt `board.json` reported as absent: research-factory-421. No timeout test: research-factory-417. |
 | 33 | Paper texts in a linked worktree | 3.7 | `lab related` and `lab open` lack the main-checkout fallback: research-factory-422. `project.registry` ignored: research-factory-423. Unreadable sidecar skipped silently: research-factory-491. Numeric registry keys skipped: research-factory-492. |
-| 34 | Signal state and loop log in a loop run | 5.2 | Signal state saved after all sends: research-factory-435. Log rotation outside the lock: research-factory-438. Unreadable `signals.json` fails every loop: research-factory-440. Failed background start not seen: research-factory-443. |
-| 35 | Lesson file writers | 5.1 | Unlocked writes with a fixed temporary name: research-factory-437. Hand edit without a History line: by design (git history records it). |
-| 36 | Check with no time limit | 5.5 | research-factory-436. |
+| 34 | Signal state and loop log in a loop run | 5.2 | Fixed: signal state per-send persistence in lab 0.29.0 (research-factory-435), locked log rotation in lab 0.29.1 (research-factory-438, research-factory-856). Open: unreadable `signals.json` (research-factory-440), failed background start not seen (research-factory-443). |
+| 35 | Lesson file writers | 5.1 | Fixed in lab 0.29.1 (research-factory-437, research-factory-856): locked writes under `<state_dir>/lab/lessons.lock` with unique temp filenames. Hand edit without a History line: by design (git history records it). |
+| 36 | Check with no time limit | 5.5 | Fixed in lab 0.29.0 (research-factory-436): 600 s process-group timeout and 2 s pipe-drain bound. |
 | 37 | Seal exits and cache | 2.3 | Deleted manifest-sealed file has no exit: research-factory-425. Check writes the cache, comment says read-only: research-factory-427. Front matter that is not a mapping: research-factory-428. One reader per commit: fixed in research-factory-414. |
-| 38 | Waits of the papers network | 4.3 | Registry lock and throttle waits with no limit: research-factory-471. Unreadable cooldown file: research-factory-472. PDF reader join: research-factory-476. Browser link cap, not probed: research-factory-480. Graph fallback order: held by research-factory-495. |
-| 39 | claimcheck verdict inputs | 4.4 | Unclosed quotation: research-factory-450. One text path with two sha256: research-factory-451. Unreadable checked file aborts the run: research-factory-452. Number searched twice: research-factory-453. |
+| 38 | Waits of the papers network | 4.3 | Fixed in papers 0.25.0 (research-factory-858): unreadable cooldown warning/removal (research-factory-472) and bounded PDF reader pipe drain (research-factory-476). Open: registry lock/throttle waits (research-factory-471), browser link cap (research-factory-480), graph fallback order (research-factory-495). |
+| 39 | claimcheck verdict inputs | 4.4 | Conflicting sha256 per text path fixed in claimcheck 0.17.2 (research-factory-451, research-factory-857). Open: unclosed quotation (research-factory-450), unreadable checked file (research-factory-452), number searched twice (research-factory-453). |
 | 40 | claimcheck kept quotation | 4.4 | By design; each state has a test (`claimcheck tests/rules.rs:2011`, `:2058`, `:2087`, `:2147`). |
 | 41 | claimcheck text index | 4.4 | Eager build: research-factory-454. Registry lines parsed twice: research-factory-455. |
 | 42 | prov run interrupt guard | 4.5 | By design (tests `prov tests/cli.rs:1596`, `:1620`, `:1749`). Placeholder before the guard: refuted at 8743e9d (fixed in prov 9ea76bb). |
-| 43 | prov command output drain | 4.5 | research-factory-446. |
+| 43 | prov command output drain | 4.5 | Fixed in prov 0.1.6 (research-factory-446): 1 s post-exit stream drain timeout. |
 | 44 | prov preflight tool probes | 4.5 | research-factory-447. |
 | 45 | agentprof scan output set | 9.1 | Mixed set after a stop in the rename phase; `report` compares counts only: research-factory-456. |
 | 46 | agentprof Claude candidate read | 9.1 | Whole-file read of each candidate: research-factory-457. Path-boundary needle: by design (test `cwd_mentions_stop_at_path_boundaries`). |
 | 47 | agentprof Claude open turns | 9.1 | Counts tool calls, documents say turns: research-factory-458. |
-| 48 | agentprof Claude content blocks | 9.1 | A failed parse drops every block silently: research-factory-459. |
-| 49 | agentprof T3 run payload | 9.1 | Fallback to model `unknown` with no note: research-factory-459. |
+| 48 | agentprof Claude content blocks | 9.1 | Fixed in agentprof 0.9.1 (research-factory-459, research-factory-860): element-by-element parsing preserves siblings and records skipped count. |
+| 49 | agentprof T3 run payload | 9.1 | Fixed in agentprof 0.9.1 (research-factory-459, research-factory-860): defaults to `unknown` and records malformed count. |
 | 50 | agentprof Codex rollout state | 9.1 | Rule by design. 468 repeated `transcript-missing` warnings per scan: research-factory-460. |
 | 51 | agentprof Codex turn and `last_ts` | 9.1 | By design at segment ends; a test pins it. End-of-file branch test: research-factory-498. |
 | 52 | ireval duplicate policy | 9.2 | By design (probe; test `check_reports_duplicates_in_unjudged_queries`). |
 | 53 | ireval missing-query policy | 9.2 | By design (probe; test `config_supplies_defaults_and_flags_override`). |
-| 54 | ireval config source | 9.2 | Not recorded in JSON: research-factory-461. Check message text not asserted: research-factory-462. |
+| 54 | ireval config source | 9.2 | Config source in JSON dropped (research-factory-461). Check duplicate-message rewrite assertion fixed in research-factory-462 (research-factory-859). |
 | 55 | ireval tie reorder | 9.2 | By design (README, tests); no ties in the 5 real runs. |
 | 56 | ireval score input and output pipe | 9.2 | NaN panic: refuted (probe; the parser rejects NaN). Broken pipe: refuted (probe). |
-| 57 | trading archive INDEX and status fields | 9.3 | INDEX after a crash: by design (test `test_index_rewrites_stale_index_after_rename`). Idea status moves: research-factory-463. Paper `status: read`: research-factory-464. Tests: research-factory-465. |
+| 57 | trading archive INDEX and status fields | 9.3 | Project retired per `dotfiles-1213` (prior audit notes kept in §9.3). |
 
 ## 9. Session, evaluation and trading machines
 

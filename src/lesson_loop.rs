@@ -813,7 +813,7 @@ mod tests {
     fn concurrent_log_rotation_preserves_old_generation() {
         let dir = tempfile::tempdir().unwrap();
         let payload = format!("MARKER-OLD\n{}", "x".repeat(LOG_ROTATE_BYTES as usize + 16));
-        for round in 0..20 {
+        for round in 0..100 {
             let sub = dir.path().join(format!("r{round}"));
             std::fs::create_dir_all(&sub).unwrap();
             std::fs::write(sub.join("loop.log"), &payload).unwrap();

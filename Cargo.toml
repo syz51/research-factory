@@ -1,6 +1,6 @@
 [package]
 name = "research-factory"
-version = "0.29.0"
+version = "0.29.1"
 edition = "2024"
 rust-version = "1.89"
 description = "lab: quality gate, lessons ledger and retrospectives for agent-driven research projects"
@@ -15,6 +15,7 @@ name = "lab"
 path = "src/main.rs"
 
 [dependencies]
+claimcheck = { git = "https://github.com/syz51/claimcheck", rev = "d230adf318ad89b9e5c1a346aa38da9a0bad067a" }
 clap = { version = "4.6.7", features = ["derive"] }
 globset = { version = "0.4.21", default-features = false }
 jiff = "1.1.1"

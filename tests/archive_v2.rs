@@ -427,6 +427,41 @@ fn update_seals_nothing_when_the_index_step_fails() {
 }
 
 #[test]
+fn update_refuses_invalid_front_matter_when_write_indexes_is_false() {
+    for seal in ["git", "manifest"] {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        write(
+            d,
+            "research.toml",
+            &format!(
+                "[lab.archive]\nmodel = 2\nseal = \"{seal}\"\nwrite_indexes = false\n\
+                 sealed = [\"docs/*.md\"]\n\
+                 [[lab.archive.index]]\nname = \"notes\"\ntitle = \"Notes\"\n\
+                 include = [\"docs/*.md\"]\noutput = \"docs/INDEX.md\"\n"
+            ),
+        );
+        write(
+            d,
+            "docs/bad.md",
+            "---\nid: N1\nstatus: not-a-valid-status\n---\n# Bad\n",
+        );
+        let out = lab(d, &["archive", "update"]);
+        assert_eq!(out.status.code(), Some(1), "seal={seal}: {}", stdout(&out));
+        let text = stdout(&out);
+        assert!(
+            text.contains("front-matter-invalid") && text.contains("docs/bad.md"),
+            "seal={seal} expected invalid front matter in stdout, got:\n{text}"
+        );
+        assert!(text.contains("Nothing sealed"), "seal={seal}:\n{text}");
+        assert!(
+            !d.join(".research/lab/archive-seal.json").exists(),
+            "seal={seal} must not write a seal manifest"
+        );
+    }
+}
+
+#[test]
 fn model_2_keys_need_model_2() {
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path();

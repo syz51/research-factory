@@ -577,12 +577,13 @@ fn write_new(path: &Path, text: &str) -> Result<(), String> {
         .map_err(|e| format!("{}: {e}", path.display()))
 }
 
-/// Acquires an exclusive lock on `<dir>/.lessons.lock` around lesson
+/// Acquires an exclusive lock on `<state_dir>/lab/lessons.lock` around lesson
 /// read-modify-write operations so concurrent `lab lesson set`/`review` calls
-/// cannot race or lose history entries.
-pub fn lock_dir(dir: &Path) -> Result<std::fs::File, String> {
+/// cannot race or lose history entries without leaving a lock file in the
+/// tracked `lessons/` directory.
+pub fn lock(project: &crate::config::Project) -> Result<std::fs::File, String> {
     crate::archive::acquire_lock(
-        &dir.join(".lessons.lock"),
+        &project.state_dir.join("lab").join("lessons.lock"),
         std::time::Duration::from_secs(30),
     )
 }
@@ -963,13 +964,16 @@ mod tests {
     #[test]
     fn concurrent_locked_lesson_writes_never_lose_history_or_fail_io() {
         let dir = tempfile::tempdir().unwrap();
-        create(dir.path(), meta("concurrent-1"), "Body.").unwrap();
+        let project = crate::config::Project::discover(dir.path(), None).unwrap();
+        let lessons_dir = project.lessons_dir();
+        create(&lessons_dir, meta("concurrent-1"), "Body.").unwrap();
 
         std::thread::scope(|s| {
             for i in 0..20 {
-                let d = dir.path();
+                let p = &project;
+                let d = &lessons_dir;
                 s.spawn(move || {
-                    let _guard = lock_dir(d).unwrap();
+                    let _guard = lock(p).unwrap();
                     let mut all = load(d).unwrap();
                     let lesson = all
                         .iter_mut()
@@ -981,7 +985,7 @@ mod tests {
             }
         });
 
-        let all = load(dir.path()).unwrap();
+        let all = load(&lessons_dir).unwrap();
         let lesson = all.iter().find(|l| l.meta.id == "concurrent-1").unwrap();
         for i in 0..20 {
             assert!(
@@ -990,5 +994,7 @@ mod tests {
                 lesson.body
             );
         }
+        assert!(!lessons_dir.join(".lessons.lock").exists());
+        assert!(project.state_dir.join("lab").join("lessons.lock").exists());
     }
 }
