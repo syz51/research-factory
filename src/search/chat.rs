@@ -340,32 +340,15 @@ fn strip_attached_lines(text: &str) -> String {
         .join("\n")
 }
 
-/// Extracts only user-authored text from an Antigravity `USER_INPUT` content
-/// string (plain, Orca, standalone CLI, or T3-wrapped) or a T3 `user_message`
-/// turn item. Drops Antigravity `<USER_REQUEST>`/`<ADDITIONAL_METADATA>`
-/// envelopes, T3 `<t3_code_instructions>`/`<t3_code_orchestration_instructions>`,
-/// `<runtime_info>`, side-chat framing, `<t3_context>`, `<assistant_citations>`,
-/// and attached-image path lines.
-fn clean_antigravity_text(raw: &str) -> Option<String> {
+/// Strips T3 Code prompt envelopes (`<t3_code_instructions>`,
+/// `<t3_code_orchestration_instructions>`, `<user_request>`), trailing
+/// `<runtime_info>`, side-chat framing, `<t3_context>`, `[Attached ...]`
+/// lines, and `<assistant_citations>` boilerplate before passing the result to
+/// `finish_user_text`.
+fn clean_t3_text(raw: &str) -> Option<String> {
     let mut s = raw.trim();
 
-    // 1. Unwrap outer Antigravity `<USER_REQUEST>...</USER_REQUEST>` envelope
-    //    (discarding trailing `<ADDITIONAL_METADATA>`, `<USER_SETTINGS_CHANGE>`, etc.).
-    if let Some(rest) = s.strip_prefix("<USER_REQUEST>") {
-        if let Some(end) = rest.rfind("</USER_REQUEST>") {
-            s = rest[..end].trim();
-        } else {
-            let trimmed = rest.trim();
-            // Truncated before `</USER_REQUEST>` with T3 boilerplate at the start:
-            // never leak T3 instructions into the index.
-            if trimmed.starts_with("<t3_code") {
-                return None;
-            }
-            s = trimmed;
-        }
-    }
-
-    // 2. Strip leading T3 instruction envelopes (`<t3_code_instructions>` and/or
+    // 1. Strip leading T3 instruction envelopes (`<t3_code_instructions>` and/or
     //    `<t3_code_orchestration_instructions>`, which may be chained), then
     //    unwrap an optional `<user_request>...</user_request>` envelope.
     loop {
@@ -399,7 +382,7 @@ fn clean_antigravity_text(raw: &str) -> Option<String> {
         s = s[..idx].trim_end();
     }
 
-    // 3. Unwrap T3 side-chat framing (`You are in a side chat beside the main thread...`).
+    // 2. Unwrap T3 side-chat framing (`You are in a side chat beside the main thread...`).
     if s.starts_with("You are in a side chat beside the main thread.") {
         let marker = s
             .find("\nUser message:\n")
@@ -411,11 +394,38 @@ fn clean_antigravity_text(raw: &str) -> Option<String> {
         s = s[marker..].trim();
     }
 
-    // 4. Strip T3 inline context, attached-file/image lines, and assistant citation boilerplate.
+    // 3. Strip T3 inline context, attached-file/image lines, and assistant citation boilerplate.
     let stripped = strip_tag_blocks(s, "<t3_context", "</t3_context>");
     let stripped = strip_attached_lines(&stripped);
     let stripped = strip_assistant_citations(&stripped);
     finish_user_text(&stripped)
+}
+
+/// Extracts only user-authored text from an Antigravity `USER_INPUT` content
+/// string (plain, Orca, standalone CLI, or T3-wrapped) or a T3 `user_message`
+/// turn item. Drops Antigravity `<USER_REQUEST>`/`<ADDITIONAL_METADATA>`
+/// envelopes before delegating T3 wrapper/boilerplate stripping to
+/// `clean_t3_text`.
+fn clean_antigravity_text(raw: &str) -> Option<String> {
+    let mut s = raw.trim();
+
+    // Unwrap outer Antigravity `<USER_REQUEST>...</USER_REQUEST>` envelope
+    // (discarding trailing `<ADDITIONAL_METADATA>`, `<USER_SETTINGS_CHANGE>`, etc.).
+    if let Some(rest) = s.strip_prefix("<USER_REQUEST>") {
+        if let Some(end) = rest.rfind("</USER_REQUEST>") {
+            s = rest[..end].trim();
+        } else {
+            let trimmed = rest.trim();
+            // Truncated before `</USER_REQUEST>` with T3 boilerplate at the start:
+            // never leak T3 instructions into the index.
+            if trimmed.starts_with("<t3_code") {
+                return None;
+            }
+            s = trimmed;
+        }
+    }
+
+    clean_t3_text(s)
 }
 
 fn truncates_content(v: &Value) -> bool {
@@ -502,16 +512,19 @@ fn user_text(v: &Value) -> Option<String> {
 }
 
 fn user_text_with_full(v: &Value, full_override: Option<&str>) -> Option<String> {
-    let blocks = |content: &Value, kind: &str| -> Option<String> {
+    let cleaned_blocks = |content: &Value, kind: &str| -> Option<String> {
         match content {
-            Value::String(s) => Some(s.clone()),
+            Value::String(s) => clean_t3_text(s),
             Value::Array(items) => {
-                let texts: Vec<&str> = items
+                let texts: Vec<String> = items
                     .iter()
                     .filter(|b| b.get("type").and_then(Value::as_str) == Some(kind))
                     .filter_map(|b| b.get("text").and_then(Value::as_str))
+                    .filter_map(clean_t3_text)
                     .collect();
-                (!texts.is_empty()).then(|| texts.join("\n"))
+                (!texts.is_empty())
+                    .then(|| texts.join("\n"))
+                    .and_then(|joined| finish_user_text(&joined))
             }
             _ => None,
         }
@@ -519,13 +532,13 @@ fn user_text_with_full(v: &Value, full_override: Option<&str>) -> Option<String>
     let flag = |k: &str| v.get(k).and_then(Value::as_bool) == Some(true);
     match v.get("type").and_then(Value::as_str) {
         Some("user") if !flag("isMeta") && !flag("isSidechain") => {
-            finish_user_text(&blocks(v.pointer("/message/content")?, "text")?)
+            cleaned_blocks(v.pointer("/message/content")?, "text")
         }
         Some("response_item")
             if v.pointer("/payload/type").and_then(Value::as_str) == Some("message")
                 && v.pointer("/payload/role").and_then(Value::as_str) == Some("user") =>
         {
-            finish_user_text(&blocks(v.pointer("/payload/content")?, "input_text")?)
+            cleaned_blocks(v.pointer("/payload/content")?, "input_text")
         }
         Some("USER_INPUT") if v.get("source").and_then(Value::as_str) == Some("USER_EXPLICIT") => {
             let content = full_override.or_else(|| v.get("content").and_then(Value::as_str))?;
@@ -1197,6 +1210,345 @@ mod tests {
                  </USER_REQUEST>"
             )
             .is_none()
+        );
+    }
+
+    #[test]
+    fn claude_code_and_codex_strip_t3_envelopes_and_followup_boilerplate() {
+        let claude = |content: Value| {
+            user_text(&json!({
+                "type": "user",
+                "message": {"content": content}
+            }))
+        };
+        let codex = |content: Value| {
+            user_text(&json!({
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "user",
+                    "content": content
+                }
+            }))
+        };
+
+        // 1. T3-wrapped first messages: single and chained instruction envelopes.
+        let t3_first = "<t3_code_instructions>\n## T3 Code interaction mode: Default\nRules.\n</t3_code_instructions>\n\n\
+            <user_request>\nExplain why FinQA recall dropped on restated filings.\n</user_request>\
+            <runtime_info>In case you're asked: you are running in T3 Code through Claude Code.</runtime_info>";
+        assert_eq!(
+            claude(json!(t3_first)).as_deref(),
+            Some("Explain why FinQA recall dropped on restated filings.")
+        );
+        assert_eq!(
+            claude(json!([{"type": "text", "text": t3_first}])).as_deref(),
+            Some("Explain why FinQA recall dropped on restated filings.")
+        );
+        assert_eq!(
+            codex(json!([{"type": "input_text", "text": t3_first}])).as_deref(),
+            Some("Explain why FinQA recall dropped on restated filings.")
+        );
+
+        let t3_chained = "<t3_code_instructions>\nCode rules.\n</t3_code_instructions>\n\n\
+            <t3_code_orchestration_instructions>\nOrchestration rules.\n</t3_code_orchestration_instructions>\n\n\
+            <user_request>\nAudit the EDINET footnote parser.\n</user_request>\
+            <runtime_info>In case you're asked: you are running in T3 Code through Codex.</runtime_info>";
+        assert_eq!(
+            claude(json!(t3_chained)).as_deref(),
+            Some("Audit the EDINET footnote parser.")
+        );
+        assert_eq!(
+            codex(json!([{"type": "input_text", "text": t3_chained}])).as_deref(),
+            Some("Audit the EDINET footnote parser.")
+        );
+
+        // Orchestration-only wrapper and truncated T3 boilerplate.
+        let t3_orch = "<t3_code_orchestration_instructions>Orch rules</t3_code_orchestration_instructions>\n\
+            <user_request>\nCompare BM25 and dense recall.\n</user_request>";
+        assert_eq!(
+            claude(json!(t3_orch)).as_deref(),
+            Some("Compare BM25 and dense recall.")
+        );
+        assert_eq!(
+            codex(json!([{"type": "input_text", "text": t3_orch}])).as_deref(),
+            Some("Compare BM25 and dense recall.")
+        );
+        assert!(
+            claude(json!(
+                "<t3_code_instructions>\nTruncated without closing tag"
+            ))
+            .is_none()
+        );
+        assert!(
+            codex(json!([{"type": "input_text", "text": "<t3_code_orchestration_instructions>\nTruncated"}]))
+                .is_none()
+        );
+
+        // 2. Follow-ups strip trailing <runtime_info>, <t3_context>, [Attached ...],
+        //    <assistant_citations>, and side-chat framing.
+        let followup_runtime = "Summarize table three findings.\n\
+            <runtime_info>In case you're asked: you are running in T3 Code.</runtime_info>\n\
+            Use `t3_feedback` only when asked.";
+        assert_eq!(
+            claude(json!(followup_runtime)).as_deref(),
+            Some("Summarize table three findings.")
+        );
+        assert_eq!(
+            codex(json!([{"type": "input_text", "text": followup_runtime}])).as_deref(),
+            Some("Summarize table three findings.")
+        );
+
+        let followup_rich = "You are in a side chat beside the main thread. The main thread may still be running.\n\n\
+            Use t3_thread_read on thread abc.\n\n\
+            User message:\n\
+            [assistant-quote-1] Could we recheck the bitemporal index?\n\n\
+            <t3_context version=\"1\">\n<context kind=\"image\" id=\"1\">\nname: shot.png\n</context>\n</t3_context>\n\n\
+            <assistant_citations>\nThe following citations refer to earlier assistant responses.\n\
+            [{\"id\":\"assistant-quote-1\",\"citation\":{\"text\":\"Assistant prose must stay out\",\"comment\":\"Check edge cases\"}}]\n\
+            </assistant_citations>\n\n\
+            [Attached image \"shot.png\" is saved at: /Users/example/.t3/userdata/attachments/shot.png]\n\
+            <runtime_info>In case you're asked: you are running in T3 Code.</runtime_info>";
+        assert_eq!(
+            claude(json!(followup_rich)).as_deref(),
+            Some("Could we recheck the bitemporal index?\nCheck edge cases")
+        );
+        assert_eq!(
+            codex(json!([{"type": "input_text", "text": followup_rich}])).as_deref(),
+            Some("Could we recheck the bitemporal index?\nCheck edge cases")
+        );
+
+        // Attachment-only / context-only follow-ups drop cleanly.
+        assert!(
+            claude(json!(
+                "[Attached file \"report.pdf\" is saved at: /tmp/report.pdf]"
+            ))
+            .is_none()
+        );
+        assert!(
+            codex(json!([{"type": "input_text", "text": "<t3_context version=\"1\">ctx</t3_context>\n<runtime_info>In case you're asked: you are running in T3 Code.</runtime_info>"}]))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn claude_code_and_codex_multi_block_messages_filter_injected_blocks_per_block() {
+        let claude = |content: Value| {
+            user_text(&json!({
+                "type": "user",
+                "message": {"content": content}
+            }))
+        };
+        let codex = |content: Value| {
+            user_text(&json!({
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "user",
+                    "content": content
+                }
+            }))
+        };
+
+        // Leading <ide_opened_file> block in Claude Code preserves following user text.
+        assert_eq!(
+            claude(json!([
+                {"type": "text", "text": "<ide_opened_file>The user opened src/search/chat.rs in the IDE.</ide_opened_file>"},
+                {"type": "text", "text": "Why does HiREC beat dense retrieval?"}
+            ]))
+            .as_deref(),
+            Some("Why does HiREC beat dense retrieval?")
+        );
+
+        // Leading <environment_context> block in Codex preserves following user text
+        // (including T3-wrapped user text).
+        assert_eq!(
+            codex(json!([
+                {"type": "input_text", "text": "<environment_context>\n  <cwd>/repo</cwd>\n</environment_context>"},
+                {"type": "input_text", "text": "<t3_code_instructions>rules</t3_code_instructions>\n\n<user_request>\nCheck the EDGAR restatement table.\n</user_request><runtime_info>In case you're asked: you are running in T3 Code.</runtime_info>"}
+            ]))
+            .as_deref(),
+            Some("Check the EDGAR restatement table.")
+        );
+
+        // Leading `# AGENTS.md` block in Codex preserves following user text.
+        assert_eq!(
+            codex(json!([
+                {"type": "input_text", "text": "# AGENTS.md instructions for /repo\n\n<INSTRUCTIONS>\nFollow rules.\n</INSTRUCTIONS>"},
+                {"type": "input_text", "text": "Compare E5 and BM25 on FinQA."}
+            ]))
+            .as_deref(),
+            Some("Compare E5 and BM25 on FinQA.")
+        );
+
+        // Multiple user text blocks separated by injected blocks join cleanly.
+        assert_eq!(
+            claude(json!([
+                {"type": "text", "text": "<ide_opened_file>src/lib.rs</ide_opened_file>"},
+                {"type": "text", "text": "First user paragraph."},
+                {"type": "text", "text": "<system-reminder>Injected reminder.</system-reminder>"},
+                {"type": "text", "text": "Second user paragraph.\n<runtime_info>In case you're asked: you are running in T3 Code.</runtime_info>"}
+            ]))
+            .as_deref(),
+            Some("First user paragraph.\nSecond user paragraph.")
+        );
+
+        // Pure injected XML blocks stay excluded (single and multi-block).
+        assert!(
+            claude(json!([
+                {"type": "text", "text": "<task-notification><status>completed</status></task-notification>"}
+            ]))
+            .is_none()
+        );
+        assert!(
+            claude(json!([
+                {"type": "text", "text": "<local-command-caveat>Caveat: local command output.</local-command-caveat>"},
+                {"type": "text", "text": "<command-name>/clear</command-name>"}
+            ]))
+            .is_none()
+        );
+        assert!(
+            codex(json!([
+                {"type": "input_text", "text": "<environment_context>\n  <cwd>/repo</cwd>\n</environment_context>"}
+            ]))
+            .is_none()
+        );
+        assert!(
+            codex(json!([
+                {"type": "input_text", "text": "# AGENTS.md instructions for /repo"},
+                {"type": "input_text", "text": "<environment_context><cwd>/repo</cwd></environment_context>"}
+            ]))
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn t3_hosted_claude_and_codex_sessions_index_clean_user_messages() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let claude_path = dir.path().join("claude-t3.jsonl");
+        std::fs::write(
+            &claude_path,
+            [
+                json!({
+                    "type": "user",
+                    "message": {
+                        "content": "<t3_code_instructions>rules</t3_code_instructions>\n\
+                            <t3_code_orchestration_instructions>orch</t3_code_orchestration_instructions>\n\
+                            <user_request>\nExplain why FinQA recall dropped.\n</user_request>\
+                            <runtime_info>In case you're asked: you are running in T3 Code.</runtime_info>"
+                    }
+                }),
+                json!({
+                    "type": "user",
+                    "message": {
+                        "content": [
+                            {"type": "text", "text": "<task-notification><status>ok</status></task-notification>"}
+                        ]
+                    }
+                }),
+                json!({
+                    "type": "user",
+                    "message": {
+                        "content": [
+                            {"type": "text", "text": "<ide_opened_file>src/search/chat.rs</ide_opened_file>"},
+                            {"type": "text", "text": "Audit the follow-up table numbers.\n\n<t3_context version=\"1\">ctx</t3_context>\n[Attached image \"plot.png\" is saved at: /tmp/plot.png]\n<runtime_info>In case you're asked: you are running in T3 Code.</runtime_info>"}
+                        ]
+                    }
+                }),
+            ]
+            .into_iter()
+            .map(|v| v.to_string())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        )
+        .unwrap();
+
+        let claude_loaded = load_session(&SessionDoc {
+            title: Some("Claude T3 session".into()),
+            start: Some("2026-12-30T10:00:00Z".into()),
+            listed: claude_path.to_string_lossy().into_owned(),
+            source: SessionSource::Transcript {
+                segments: vec![claude_path],
+            },
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            claude_loaded
+                .units
+                .iter()
+                .map(|u| (u.start, u.body.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                (1, "Explain why FinQA recall dropped."),
+                (3, "Audit the follow-up table numbers."),
+            ]
+        );
+
+        let codex_path = dir.path().join("codex-t3.jsonl");
+        std::fs::write(
+            &codex_path,
+            [
+                json!({
+                    "type": "response_item",
+                    "payload": {
+                        "type": "message",
+                        "role": "user",
+                        "content": [
+                            {"type": "input_text", "text": "# AGENTS.md instructions for /repo"},
+                            {"type": "input_text", "text": "<environment_context><cwd>/repo</cwd></environment_context>"}
+                        ]
+                    }
+                }),
+                json!({
+                    "type": "response_item",
+                    "payload": {
+                        "type": "message",
+                        "role": "user",
+                        "content": [
+                            {"type": "input_text", "text": "<environment_context><cwd>/repo</cwd></environment_context>"},
+                            {"type": "input_text", "text": "<t3_code_instructions>rules</t3_code_instructions>\n<user_request>\nCompare dense and sparse FinQA scores.\n</user_request><runtime_info>In case you're asked: you are running in T3 Code.</runtime_info>"}
+                        ]
+                    }
+                }),
+                json!({
+                    "type": "response_item",
+                    "payload": {
+                        "type": "message",
+                        "role": "user",
+                        "content": [
+                            {"type": "input_text", "text": "You are in a side chat beside the main thread.\n\nUser message:\nCheck the EDINET footnote recall.\n<runtime_info>In case you're asked: you are running in T3 Code.</runtime_info>"}
+                        ]
+                    }
+                }),
+            ]
+            .into_iter()
+            .map(|v| v.to_string())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        )
+        .unwrap();
+
+        let codex_loaded = load_session(&SessionDoc {
+            title: Some("Codex T3 session".into()),
+            start: Some("2026-12-30T11:00:00Z".into()),
+            listed: codex_path.to_string_lossy().into_owned(),
+            source: SessionSource::Transcript {
+                segments: vec![codex_path],
+            },
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            codex_loaded
+                .units
+                .iter()
+                .map(|u| (u.start, u.body.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                (2, "Compare dense and sparse FinQA scores."),
+                (3, "Check the EDINET footnote recall."),
+            ]
         );
     }
 
