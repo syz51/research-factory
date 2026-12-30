@@ -531,6 +531,10 @@ const LEFT_OUT: &[(&str, &[&str])] = &[
             "Continue where you left off",
             "Delegated task turn ended.",
             "Delegated tasks turns ended.",
+            "Stop hook feedback:",
+            "Stop hook blocked termination:",
+            "Wake-up hook:",
+            "[Wake-up",
         ],
     ),
 ];
@@ -544,8 +548,9 @@ fn left_out(text: &str) -> Option<&'static str> {
         .find(|(_, openings)| openings.iter().any(|o| text.starts_with(o)))
         .map(|(rule, _)| *rule)
         .or_else(|| {
-            (text.starts_with("Pull request #")
+            ((text.starts_with("Pull request #")
                 && text.ends_with(", so T3 Code stopped watching it."))
+                || (text.starts_with("board ") && text.contains("away from it")))
             .then_some("wake-up")
         })
         .or_else(|| (super::han::word_count(text) < MIN_WORDS).then_some("short"))
@@ -1388,8 +1393,361 @@ mod tests {
             ),
             Some("wake-up")
         );
+        assert_eq!(
+            left_out("Stop hook feedback:\nFinish running cargo test before stopping."),
+            Some("wake-up")
+        );
+        assert_eq!(
+            left_out(
+                "Stop hook blocked termination: open task research-factory-850 is still doing."
+            ),
+            Some("wake-up")
+        );
+        assert_eq!(
+            left_out("Wake-up hook: board task research-factory-850 received a new note."),
+            Some("wake-up")
+        );
+        assert_eq!(
+            left_out("[Wake-up] Background check finished with exit code 0."),
+            Some("wake-up")
+        );
+        assert_eq!(
+            left_out(
+                "board research-factory-850 is still doing; park it before walking away from it."
+            ),
+            Some("wake-up")
+        );
         assert_eq!(left_out("yes please"), Some("short"));
         assert_eq!(left_out("Why does HiREC win?"), None);
+        assert_eq!(
+            left_out("Why did the Stop hook feedback: message trigger on our test run?"),
+            None
+        );
+        assert_eq!(
+            left_out("How does Stop hook blocked termination: interact with subagents?"),
+            None
+        );
+        assert_eq!(
+            left_out("Can we inspect the Wake-up hook: timing in session logs?"),
+            None
+        );
+        assert_eq!(
+            left_out("Where do [Wake-up notices get logged in the transcript?"),
+            None
+        );
+        assert_eq!(
+            left_out("Why did the board task keep moving away from it in the demo?"),
+            None
+        );
+        assert_eq!(
+            left_out("board notes should mention the ablation results"),
+            None
+        );
+    }
+
+    #[test]
+    fn hook_wake_up_prompts_are_excluded_across_transcript_formats() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Claude Code + Codex + native Antigravity + headless ACP JSONL records.
+        let claude = dir.path().join("claude.jsonl");
+        std::fs::write(
+            &claude,
+            [
+                json!({"type": "user", "message": {"content": "Stop hook feedback:\nFix clippy warnings."}}),
+                json!({"type": "user", "message": {"content": "Stop hook blocked termination: task still doing."}}),
+                json!({"type": "user", "message": {"content": "Why did the stop hook fire on my commit?"}}),
+            ]
+            .into_iter()
+            .map(|v| v.to_string())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        )
+        .unwrap();
+        let claude_loaded = load_session(&SessionDoc {
+            title: Some("Claude hooks".into()),
+            start: Some("2026-12-30T01:00:00Z".into()),
+            listed: claude.to_string_lossy().into_owned(),
+            source: SessionSource::Transcript {
+                segments: vec![claude],
+            },
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            claude_loaded
+                .units
+                .iter()
+                .map(|u| (u.start, u.body.as_str()))
+                .collect::<Vec<_>>(),
+            [(3, "Why did the stop hook fire on my commit?")]
+        );
+        assert_eq!(
+            claude_loaded.row.info,
+            Some(json!({"left_out": {"wake-up": 2}}))
+        );
+
+        let codex = dir.path().join("codex.jsonl");
+        std::fs::write(
+            &codex,
+            [
+                json!({
+                    "type": "response_item",
+                    "payload": {
+                        "type": "message",
+                        "role": "user",
+                        "content": [{"type": "input_text", "text": "Wake-up hook: peer task completed."}]
+                    }
+                }),
+                json!({
+                    "type": "response_item",
+                    "payload": {
+                        "type": "message",
+                        "role": "user",
+                        "content": [{"type": "input_text", "text": "board research-factory-850 is still open; do not walk away from it."}]
+                    }
+                }),
+                json!({
+                    "type": "response_item",
+                    "payload": {
+                        "type": "message",
+                        "role": "user",
+                        "content": [{"type": "input_text", "text": "How should we organize board tasks for the ablation study?"}]
+                    }
+                }),
+            ]
+            .into_iter()
+            .map(|v| v.to_string())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        )
+        .unwrap();
+        let codex_loaded = load_session(&SessionDoc {
+            title: Some("Codex hooks".into()),
+            start: Some("2026-12-30T02:00:00Z".into()),
+            listed: codex.to_string_lossy().into_owned(),
+            source: SessionSource::Transcript {
+                segments: vec![codex],
+            },
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            codex_loaded
+                .units
+                .iter()
+                .map(|u| (u.start, u.body.as_str()))
+                .collect::<Vec<_>>(),
+            [(
+                3,
+                "How should we organize board tasks for the ablation study?"
+            )]
+        );
+        assert_eq!(
+            codex_loaded.row.info,
+            Some(json!({"left_out": {"wake-up": 2}}))
+        );
+
+        let antigravity = dir.path().join("antigravity.jsonl");
+        std::fs::write(
+            &antigravity,
+            [
+                json!({
+                    "type": "USER_INPUT",
+                    "source": "USER_EXPLICIT",
+                    "content": "<USER_REQUEST>\n[Wake-up] Subagent finished building the index.\n</USER_REQUEST>"
+                }),
+                json!({
+                    "type": "USER_INPUT",
+                    "source": "USER_EXPLICIT",
+                    "content": "<USER_REQUEST>\nStop hook feedback: add unit tests for left_out.\n</USER_REQUEST>"
+                }),
+                json!({
+                    "type": "USER_INPUT",
+                    "source": "USER_EXPLICIT",
+                    "content": "<USER_REQUEST>\nShould the stop hook check board tasks before pushing?\n</USER_REQUEST>"
+                }),
+            ]
+            .into_iter()
+            .map(|v| v.to_string())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        )
+        .unwrap();
+        let ag_loaded = load_session(&SessionDoc {
+            title: Some("Antigravity hooks".into()),
+            start: Some("2026-12-30T03:00:00Z".into()),
+            listed: antigravity.to_string_lossy().into_owned(),
+            source: SessionSource::Transcript {
+                segments: vec![antigravity],
+            },
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            ag_loaded
+                .units
+                .iter()
+                .map(|u| (u.start, u.body.as_str()))
+                .collect::<Vec<_>>(),
+            [(3, "Should the stop hook check board tasks before pushing?")]
+        );
+        assert_eq!(
+            ag_loaded.row.info,
+            Some(json!({"left_out": {"wake-up": 2}}))
+        );
+
+        let acp = dir.path().join("acp.jsonl");
+        std::fs::write(
+            &acp,
+            [
+                json!({
+                    "dir": "client",
+                    "payload": {
+                        "id": 1,
+                        "jsonrpc": "2.0",
+                        "method": "session/prompt",
+                        "params": {"prompt": "Stop hook feedback:\nRun clippy before finishing."}
+                    }
+                }),
+                json!({
+                    "dir": "client",
+                    "payload": {
+                        "id": 2,
+                        "jsonrpc": "2.0",
+                        "method": "session/prompt",
+                        "params": {"prompt": [{"type": "text", "text": "Stop hook blocked termination: dirty worktree."}]}
+                    }
+                }),
+                json!({
+                    "dir": "client",
+                    "payload": {
+                        "id": 3,
+                        "jsonrpc": "2.0",
+                        "method": "session/prompt",
+                        "params": {"prompt": "Wake-up hook: scheduled check triggered."}
+                    }
+                }),
+                json!({
+                    "dir": "client",
+                    "payload": {
+                        "id": 4,
+                        "jsonrpc": "2.0",
+                        "method": "session/prompt",
+                        "params": {"prompt": [{"type": "text", "text": "[Wake-up] Background job exited."}]}
+                    }
+                }),
+                json!({
+                    "dir": "client",
+                    "payload": {
+                        "id": 5,
+                        "jsonrpc": "2.0",
+                        "method": "session/prompt",
+                        "params": {"prompt": "board research-factory-850 is still doing; do not step away from it."}
+                    }
+                }),
+                json!({
+                    "dir": "client",
+                    "payload": {
+                        "id": 6,
+                        "jsonrpc": "2.0",
+                        "method": "session/prompt",
+                        "params": {"prompt": "Explain why the stop hook and board check ran twice."}
+                    }
+                }),
+            ]
+            .into_iter()
+            .map(|v| v.to_string())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        )
+        .unwrap();
+        let acp_loaded = load_session(&SessionDoc {
+            title: Some("ACP hooks".into()),
+            start: Some("2026-12-30T04:00:00Z".into()),
+            listed: acp.to_string_lossy().into_owned(),
+            source: SessionSource::Transcript {
+                segments: vec![acp],
+            },
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            acp_loaded
+                .units
+                .iter()
+                .map(|u| (u.start, u.body.as_str()))
+                .collect::<Vec<_>>(),
+            [(6, "Explain why the stop hook and board check ran twice.")]
+        );
+        assert_eq!(
+            acp_loaded.row.info,
+            Some(json!({"left_out": {"wake-up": 5}}))
+        );
+
+        // 2. T3 SQLite turn-items format.
+        let db = dir.path().join("statev2.sqlite");
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE orchestration_v2_projection_turn_items (
+                turn_item_id TEXT PRIMARY KEY,
+                thread_id TEXT NOT NULL,
+                ordinal INTEGER NOT NULL,
+                type TEXT NOT NULL,
+                status TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                payload_json TEXT NOT NULL
+            );",
+        )
+        .unwrap();
+        for (id, ord, text) in [
+            ("ti-1", 1, "Stop hook feedback:\nResolve failing tests."),
+            ("ti-2", 2, "Stop hook blocked termination: unpushed commit."),
+            ("ti-3", 3, "Wake-up hook: PR checks updated."),
+            ("ti-4", 4, "[Wake-up: timer] Check daemon logs."),
+            (
+                "ti-5",
+                5,
+                "board research-factory-850 is still doing; do not move away from it.",
+            ),
+            (
+                "ti-6",
+                6,
+                "Can you explain the board workflow and stop hook rules?",
+            ),
+        ] {
+            conn.execute(
+                "INSERT INTO orchestration_v2_projection_turn_items \
+                 (turn_item_id, thread_id, ordinal, type, status, updated_at, payload_json) \
+                 VALUES (?1, 't-hooks', ?2, 'user_message', 'completed', '2026-12-30T05:00:00Z', ?3)",
+                rusqlite::params![id, ord, json!({"createdBy": "user", "text": text}).to_string()],
+            )
+            .unwrap();
+        }
+        drop(conn);
+        let t3_loaded = load_session(&SessionDoc {
+            title: Some("T3 hooks".into()),
+            start: Some("2026-12-30T05:00:00Z".into()),
+            listed: "~/.t3/userdata/statev2.sqlite".into(),
+            source: SessionSource::TurnItems {
+                file: db,
+                thread_id: "t-hooks".into(),
+            },
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            t3_loaded
+                .units
+                .iter()
+                .map(|u| (u.start, u.body.as_str()))
+                .collect::<Vec<_>>(),
+            [(6, "Can you explain the board workflow and stop hook rules?")]
+        );
+        assert_eq!(
+            t3_loaded.row.info,
+            Some(json!({"left_out": {"wake-up": 5}}))
+        );
     }
 
     #[test]
