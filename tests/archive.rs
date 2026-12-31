@@ -619,7 +619,7 @@ fn review_cases_links_titles_and_seals() {
 fn kept_links_cover_only_the_sealed_text_of_append_only_files() {
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path();
-    let gone = "/Users/nobody/Downloads/plan.pdf";
+    let gone = "/nonexistent/Downloads/plan.pdf";
     let entry = |file: &str, target: &str| {
         format!(
             "[[lab.archive.kept_link]]\nfile = \"{file}\"\ntarget = \"{target}\"\nreason = \"quotes a past answer\"\n"
