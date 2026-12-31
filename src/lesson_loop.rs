@@ -23,6 +23,7 @@ pub const SCHEMA: &str = "rf.loop/1";
 pub const UNREADABLE_RECORD: &str = "the previous loop record was unreadable";
 const MEASURE_TIMEOUT: Duration = Duration::from_secs(600);
 const NOTIFY_TIMEOUT: Duration = Duration::from_secs(60);
+const NOTIFY_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 const TAIL_LINES: usize = 20;
 /// `loop.log` is moved to `loop.log.1` once it is larger than this.
 const LOG_ROTATE_BYTES: u64 = 1 << 20;
@@ -307,6 +308,20 @@ fn run_measure(
     )
 }
 
+enum NotifyPipe {
+    Stdin(std::io::Result<()>),
+    Stdout(Vec<u8>),
+    Stderr(Vec<u8>),
+}
+
+fn format_timeout(d: Duration) -> String {
+    if d.subsec_nanos() == 0 {
+        format!("{} s", d.as_secs())
+    } else {
+        format!("{} ms", d.as_millis())
+    }
+}
+
 /// Sends one signal: its JSON on the notify command's stdin. `Ok` holds the
 /// command's stdout.
 fn notify(
@@ -314,6 +329,24 @@ fn notify(
     argv: &[String],
     signal: &Signal,
     log: &mut std::fs::File,
+) -> Result<String, String> {
+    notify_with_timeouts(
+        project,
+        argv,
+        signal,
+        log,
+        NOTIFY_TIMEOUT,
+        NOTIFY_DRAIN_TIMEOUT,
+    )
+}
+
+fn notify_with_timeouts(
+    project: &Project,
+    argv: &[String],
+    signal: &Signal,
+    log: &mut std::fs::File,
+    timeout: Duration,
+    drain_timeout: Duration,
 ) -> Result<String, String> {
     let json = serde_json::to_string(signal).map_err(|e| e.to_string())? + "\n";
     let mut child = Command::new(project.resolve_program(&argv[0]))
@@ -326,47 +359,70 @@ fn notify(
         .spawn()
         .map_err(|e| format!("could not start `{}`: {e}", argv[0]))?;
     let mut stdin = child.stdin.take().expect("stdin is piped");
-    let writer = std::thread::spawn(move || stdin.write_all(json.as_bytes()));
+    let mut stdout = child.stdout.take().expect("stdout is piped");
+    let mut stderr = child.stderr.take().expect("stderr is piped");
     let (tx, rx) = std::sync::mpsc::channel();
-    for (n, mut pipe) in [
-        (
-            0,
-            Box::new(child.stdout.take().expect("stdout is piped"))
-                as Box<dyn std::io::Read + Send>,
-        ),
-        (1, Box::new(child.stderr.take().expect("stderr is piped"))),
-    ] {
-        let tx = tx.clone();
-        std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = pipe.read_to_end(&mut buf);
-            let _ = tx.send((n, buf));
-        });
+    let tx_in = tx.clone();
+    std::thread::spawn(move || {
+        let res = stdin.write_all(json.as_bytes());
+        drop(stdin);
+        let _ = tx_in.send(NotifyPipe::Stdin(res));
+    });
+    let tx_out = tx.clone();
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout.read_to_end(&mut buf);
+        let _ = tx_out.send(NotifyPipe::Stdout(buf));
+    });
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stderr.read_to_end(&mut buf);
+        let _ = tx.send(NotifyPipe::Stderr(buf));
+    });
+    let ended = wait_for(&mut child, timeout).map_err(|e| e.to_string())?;
+    // A process the notify command left running may hold the pipes open;
+    // share one post-exit drain deadline across stdin, stdout, and stderr.
+    let deadline = Instant::now() + drain_timeout;
+    let mut stdin_result = None;
+    let mut out = None;
+    let mut err = None;
+    let mut disconnected = false;
+    while stdin_result.is_none() || out.is_none() || err.is_none() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        match rx.recv_timeout(remaining) {
+            Ok(NotifyPipe::Stdin(r)) => stdin_result = Some(r),
+            Ok(NotifyPipe::Stdout(b)) => out = Some(b),
+            Ok(NotifyPipe::Stderr(b)) => err = Some(b),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => break,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                disconnected = true;
+                break;
+            }
+        }
     }
-    drop(tx);
-    let ended = wait_for(&mut child, NOTIFY_TIMEOUT).map_err(|e| e.to_string())?;
-    match writer.join() {
-        Ok(Ok(())) => {}
-        Ok(Err(e)) => {
+    match stdin_result {
+        Some(Ok(())) => {}
+        Some(Err(e)) => {
             let _ = writeln!(log, "-- notify {}: writing the signal: {e}", signal.id);
         }
-        Err(_) => {
+        None if disconnected => {
             let _ = writeln!(log, "-- notify {}: the writer thread panicked", signal.id);
         }
-    }
-    // A process the notify command left running may hold the pipes open.
-    let (mut out, mut err) = (Vec::new(), Vec::new());
-    for _ in 0..2 {
-        match rx.recv_timeout(Duration::from_secs(5)) {
-            Ok((0, b)) => out = b,
-            Ok((_, b)) => err = b,
-            Err(_) => break,
+        None => {
+            let _ = writeln!(
+                log,
+                "-- notify {}: stdin writer did not finish within {} after exit",
+                signal.id,
+                format_timeout(drain_timeout),
+            );
         }
     }
-    let (out, err) = (
-        String::from_utf8_lossy(&out).into_owned(),
-        String::from_utf8_lossy(&err).into_owned(),
-    );
+    let out = out
+        .map(|b| String::from_utf8_lossy(&b).into_owned())
+        .unwrap_or_default();
+    let err = err
+        .map(|b| String::from_utf8_lossy(&b).into_owned())
+        .unwrap_or_default();
     if !err.trim().is_empty() {
         let _ = writeln!(log, "-- notify {}: {}", signal.id, err.trim_end());
     }
@@ -374,8 +430,8 @@ fn notify(
         Ended::Exit(s) if s.success() => Ok(out),
         Ended::Exit(s) => Err(format!("{}: {}", describe(s), tail(&err, 10, 500))),
         Ended::TimedOut => Err(format!(
-            "timed out after {} s: {}",
-            NOTIFY_TIMEOUT.as_secs(),
+            "timed out after {}: {}",
+            format_timeout(timeout),
             tail(&err, 10, 500)
         )),
     }
@@ -831,5 +887,140 @@ mod tests {
                 "round {round} lost old log generation"
             );
         }
+    }
+
+    struct KillPidFileOnDrop(PathBuf);
+
+    impl Drop for KillPidFileOnDrop {
+        fn drop(&mut self) {
+            if let Ok(text) = std::fs::read_to_string(&self.0) {
+                for pid in text.split_whitespace() {
+                    let _ = Command::new("/bin/kill")
+                        .args(["-KILL", pid])
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status();
+                }
+            }
+        }
+    }
+
+    fn test_project(root: &Path) -> Project {
+        std::fs::write(root.join("research.toml"), "[project]\nname = \"demo\"\n").unwrap();
+        Project::discover(root, None).unwrap()
+    }
+
+    fn test_signal(body: String) -> Signal {
+        Signal {
+            schema: signals::SCHEMA.into(),
+            project: "demo".into(),
+            id: "sig-test".into(),
+            kind: "test".into(),
+            lesson: None,
+            title: "Test signal".into(),
+            body,
+            detail: "detail".into(),
+            repeat: false,
+            reopened: false,
+            reference: None,
+            first_seen: "2026-01-01T00:00:00Z".into(),
+            at: "2026-01-01T00:00:00Z".into(),
+        }
+    }
+
+    #[test]
+    fn notify_bounds_stdin_writer_when_grandchild_holds_stdin_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = test_project(dir.path());
+        let pid_file = dir.path().join("grandchild.pid");
+        let _cleanup = KillPidFileOnDrop(pid_file.clone());
+        let log_path = dir.path().join("loop.log");
+        let mut log = std::fs::File::create(&log_path).unwrap();
+
+        // Exceeds OS pipe buffer (16 KiB on macOS, 64 KiB-1 MiB on Linux) so
+        // stdin.write_all blocks while the grandchild keeps stdin open unread.
+        let signal = test_signal("x".repeat(2 * 1024 * 1024));
+        // Duplicate stdin onto fd 3 before backgrounding so POSIX sh does not
+        // redirect the background job's stdin to /dev/null.
+        let script = format!(
+            "exec 3<&0; sleep 30 <&3 >/dev/null 2>&1 & echo $! > '{}'; echo board:42",
+            pid_file.display()
+        );
+        let argv = vec!["sh".into(), "-c".into(), script];
+        let drain_timeout = Duration::from_millis(200);
+
+        let start = Instant::now();
+        let out = notify_with_timeouts(
+            &project,
+            &argv,
+            &signal,
+            &mut log,
+            Duration::from_secs(10),
+            drain_timeout,
+        )
+        .unwrap();
+        let elapsed = start.elapsed();
+
+        assert_eq!(out, "board:42\n");
+        assert!(
+            elapsed >= Duration::from_millis(180),
+            "expected stdin writer to block until drain deadline, finished too fast in {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "expected notify to return within bounded drain timeout, took {elapsed:?}"
+        );
+        let log_text = std::fs::read_to_string(&log_path).unwrap();
+        assert!(
+            log_text.contains(
+                "-- notify sig-test: stdin writer did not finish within 200 ms after exit"
+            ),
+            "expected stdin drain timeout in log:\n{log_text}"
+        );
+    }
+
+    #[test]
+    fn notify_shares_one_post_exit_drain_deadline_across_pipes() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = test_project(dir.path());
+        let pid_file = dir.path().join("grandchild.pid");
+        let _cleanup = KillPidFileOnDrop(pid_file.clone());
+        let log_path = dir.path().join("loop.log");
+        let mut log = std::fs::File::create(&log_path).unwrap();
+
+        let signal = test_signal("small payload".into());
+        // First grandchild closes stdout after 1 s; second holds stderr open
+        // for 30 s. With a 1500 ms shared deadline, notify receives stdout and
+        // returns at ~1500 ms rather than starting a fresh 1500 ms wait (~2500 ms).
+        let script = format!(
+            "(sleep 1; echo ok) <&- 2>/dev/null & echo $! >> '{p}'; \
+             sleep 30 <&- >/dev/null & echo $! >> '{p}'",
+            p = pid_file.display()
+        );
+        let argv = vec!["sh".into(), "-c".into(), script];
+        let drain_timeout = Duration::from_millis(1500);
+
+        let start = Instant::now();
+        let out = notify_with_timeouts(
+            &project,
+            &argv,
+            &signal,
+            &mut log,
+            Duration::from_secs(10),
+            drain_timeout,
+        )
+        .unwrap();
+        let elapsed = start.elapsed();
+
+        assert_eq!(out, "ok\n");
+        assert!(
+            elapsed >= Duration::from_millis(1450),
+            "expected drain to wait until shared deadline, finished in {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(2300),
+            "expected single shared deadline (1500 ms), not per-iteration timeouts (>= 2500 ms); took {elapsed:?}"
+        );
     }
 }
