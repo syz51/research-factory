@@ -217,7 +217,7 @@ A kept link (`[[lab.archive.kept_link]]`, since lab 0.9.11, whose older versions
 ```toml
 [[lab.archive.kept_link]]
 file = "docs/research/history/01-2026-10-02-start.md"  # relative to the project root
-target = "/Users/me/Downloads/plan.pdf"               # the link destination exactly as written
+target = "/mnt/other-machine/plan.pdf"                # the link destination exactly as written
 reason = "quotes a past chat answer that linked a file on another machine"
 ```
 

@@ -1100,7 +1100,7 @@ mod tests {
             text(json!({
                 "type": "USER_INPUT",
                 "source": "USER_EXPLICIT",
-                "content": "<USER_REQUEST>\n<t3_code_instructions>rules</t3_code_instructions>\n\n<user_request>\nYou are in a side chat beside the main thread. The main thread may still be running in the same worktree.\n\nUse t3_thread_read on thread abc.\n\nUser message:\n[assistant-quote-1] Could we audit the EDINET parser?\n\n<t3_context version=\"1\">\n<context kind=\"image\" id=\"1\">\nname: shot.png\n</context>\n</t3_context>\n\n<assistant_citations>\nThe following citations refer to earlier assistant responses.\n[{\"id\":\"assistant-quote-1\",\"citation\":{\"text\":\"Assistant prose should not appear\",\"comment\":\"Keep it concise\"}}]\n</assistant_citations>\n\n[Attached image \"shot.png\" is saved at: /Users/example/.t3/userdata/attachments/shot.png]\n</user_request>\n</USER_REQUEST>"
+                "content": "<USER_REQUEST>\n<t3_code_instructions>rules</t3_code_instructions>\n\n<user_request>\nYou are in a side chat beside the main thread. The main thread may still be running in the same worktree.\n\nUse t3_thread_read on thread abc.\n\nUser message:\n[assistant-quote-1] Could we audit the EDINET parser?\n\n<t3_context version=\"1\">\n<context kind=\"image\" id=\"1\">\nname: shot.png\n</context>\n</t3_context>\n\n<assistant_citations>\nThe following citations refer to earlier assistant responses.\n[{\"id\":\"assistant-quote-1\",\"citation\":{\"text\":\"Assistant prose should not appear\",\"comment\":\"Keep it concise\"}}]\n</assistant_citations>\n\n[Attached image \"shot.png\" is saved at: /tmp/t3/userdata/attachments/shot.png]\n</user_request>\n</USER_REQUEST>"
             }))
             .as_deref(),
             Some("Could we audit the EDINET parser?\nKeep it concise")
@@ -1306,7 +1306,7 @@ mod tests {
             <assistant_citations>\nThe following citations refer to earlier assistant responses.\n\
             [{\"id\":\"assistant-quote-1\",\"citation\":{\"text\":\"Assistant prose must stay out\",\"comment\":\"Check edge cases\"}}]\n\
             </assistant_citations>\n\n\
-            [Attached image \"shot.png\" is saved at: /Users/example/.t3/userdata/attachments/shot.png]\n\
+            [Attached image \"shot.png\" is saved at: /tmp/t3/userdata/attachments/shot.png]\n\
             <runtime_info>In case you're asked: you are running in T3 Code.</runtime_info>";
         assert_eq!(
             claude(json!(followup_rich)).as_deref(),
