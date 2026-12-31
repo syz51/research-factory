@@ -164,14 +164,14 @@ pub fn background(project: &Project) -> Result<ExitCode, String> {
 /// operating system releases it when the process exits, however it exits, so
 /// a loop that died leaves no stale lock behind.
 struct Lock {
-    _file: std::fs::File,
+    _file: crate::archive::FileLock,
 }
 
 impl Lock {
     /// Takes the lock, or `None` when another loop holds it.
     fn acquire(dir: &Path) -> Result<Option<Self>, String> {
         let path = dir.join("lock");
-        let mut f = std::fs::OpenOptions::new()
+        let f = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
@@ -185,11 +185,13 @@ impl Lock {
                 return Err(format!("{}: {e}", path.display()));
             }
         }
+        let mut lock = crate::archive::FileLock::new(f);
         // For whoever looks: which process holds it.
-        f.set_len(0)
-            .and_then(|()| writeln!(f, "pid {}", std::process::id()))
+        lock.file_mut()
+            .set_len(0)
+            .and_then(|()| writeln!(lock.file_mut(), "pid {}", std::process::id()))
             .map_err(|e| format!("{}: {e}", path.display()))?;
-        Ok(Some(Self { _file: f }))
+        Ok(Some(Self { _file: lock }))
     }
 }
 

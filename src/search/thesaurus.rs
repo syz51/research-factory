@@ -115,7 +115,7 @@ fn lock_path(project: &Project, file: &Path) -> PathBuf {
     std::env::temp_dir().join(format!("lab-thesaurus-{hex}.lock"))
 }
 
-fn lock(project: &Project, file: &Path) -> Result<std::fs::File, String> {
+fn lock(project: &Project, file: &Path) -> Result<crate::archive::FileLock, String> {
     let lock_file = lock_path(project, file);
     crate::archive::acquire_lock(&lock_file, std::time::Duration::from_secs(30))
 }

@@ -83,7 +83,7 @@ impl Decisions {
         Ok(file.with_file_name("retro.json.lock"))
     }
 
-    fn lock(project: &Project) -> Result<std::fs::File, String> {
+    fn lock(project: &Project) -> Result<crate::archive::FileLock, String> {
         let path = Self::lock_path(project)?;
         crate::archive::acquire_lock(&path, std::time::Duration::from_secs(30))
     }

@@ -379,12 +379,52 @@ pub fn write_atomically(path: &Path, bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+/// Advisory exclusive lock guard on an open [`std::fs::File`].
+///
+/// Calls [`std::fs::File::unlock`] in [`Drop`] before closing the descriptor so
+/// an un-`exec`ed child process spawned concurrently on another thread cannot
+/// keep the `flock(2)` open file description locked after the guard drops.
+#[derive(Debug)]
+pub struct FileLock(Option<std::fs::File>);
+
+impl FileLock {
+    /// Wraps an already-locked [`std::fs::File`] so it is unlocked on drop.
+    pub(crate) fn new(file: std::fs::File) -> Self {
+        Self(Some(file))
+    }
+
+    /// Borrows the underlying locked file.
+    pub(crate) fn file(&self) -> &std::fs::File {
+        self.0
+            .as_ref()
+            .expect("FileLock holds a file until released")
+    }
+
+    /// Mutably borrows the underlying locked file.
+    pub(crate) fn file_mut(&mut self) -> &mut std::fs::File {
+        self.0
+            .as_mut()
+            .expect("FileLock holds a file until released")
+    }
+
+    /// Releases ownership of the file without unlocking it (for handing the
+    /// open file description to a child process).
+    pub(crate) fn into_file(mut self) -> std::fs::File {
+        self.0.take().expect("FileLock holds a file until released")
+    }
+}
+
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        if let Some(file) = self.0.take() {
+            let _ = file.unlock();
+        }
+    }
+}
+
 /// Acquires an exclusive advisory lock on `path`, waiting up to `timeout`.
 /// Fails with a message naming `path` if the lock stays held past `timeout`.
-pub(crate) fn acquire_lock(
-    path: &Path,
-    timeout: std::time::Duration,
-) -> Result<std::fs::File, String> {
+pub(crate) fn acquire_lock(path: &Path, timeout: std::time::Duration) -> Result<FileLock, String> {
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     }
@@ -398,7 +438,7 @@ pub(crate) fn acquire_lock(
     let deadline = std::time::Instant::now() + timeout;
     loop {
         match file.try_lock() {
-            Ok(()) => return Ok(file),
+            Ok(()) => return Ok(FileLock::new(file)),
             Err(std::fs::TryLockError::WouldBlock) => {
                 if std::time::Instant::now() >= deadline {
                     return Err(format!(
@@ -1043,5 +1083,73 @@ mod tests {
                 "manifest seal must not write a seal on invalid front matter"
             );
         }
+    }
+
+    #[test]
+    fn file_lock_drop_unlocks_even_while_a_cloned_descriptor_stays_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.lock");
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .unwrap();
+        file.try_lock().unwrap();
+        // A cloned fd shares the open file description, just like a forked
+        // child before execve() closes O_CLOEXEC descriptors.
+        let inherited = file.try_clone().unwrap();
+        let guard = super::FileLock::new(file);
+
+        let probe = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        assert!(matches!(
+            probe.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+
+        drop(guard);
+        // Dropping FileLock explicitly unlocked the open file description even
+        // though `inherited` is still open.
+        probe.try_lock().unwrap();
+        probe.unlock().unwrap();
+        drop(inherited);
+    }
+
+    #[test]
+    fn file_lock_into_file_preserves_lock_for_a_cloned_descriptor() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("handoff.lock");
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .unwrap();
+        file.try_lock().unwrap();
+        let child_fd = file.try_clone().unwrap();
+        let guard = super::FileLock::new(file);
+
+        drop(guard.into_file());
+
+        let probe = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        assert!(matches!(
+            probe.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+
+        child_fd.unlock().unwrap();
+        drop(child_fd);
+        probe.try_lock().unwrap();
+        probe.unlock().unwrap();
     }
 }

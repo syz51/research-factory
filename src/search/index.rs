@@ -17,6 +17,8 @@ use std::time::{Duration, Instant};
 use rusqlite::{Connection, ErrorCode, OpenFlags, Transaction, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
 
+use crate::archive::FileLock;
+
 use super::sources::{self, Doc, Loader, Resolver, Said};
 use super::{Context, Scope, graph, han};
 
@@ -294,7 +296,7 @@ fn open_current(ctx: &Context) -> Result<Option<Connection>, String> {
 }
 
 /// The write lock, when no other process holds it.
-fn try_lock(ctx: &Context) -> Result<Option<File>, String> {
+fn try_lock(ctx: &Context) -> Result<Option<FileLock>, String> {
     let path = ctx.dir.join("lock");
     let file = File::options()
         .create(true)
@@ -303,7 +305,7 @@ fn try_lock(ctx: &Context) -> Result<Option<File>, String> {
         .open(&path)
         .map_err(|e| format!("{}: {e}", path.display()))?;
     match file.try_lock() {
-        Ok(()) => Ok(Some(file)),
+        Ok(()) => Ok(Some(FileLock::new(file))),
         Err(TryLockError::WouldBlock) => Ok(None),
         Err(TryLockError::Error(e)) => Err(format!("{}: {e}", path.display())),
     }
@@ -827,7 +829,7 @@ mod tests {
         assert_ne!(Some(stamp), sources::file_stamp(&root.join("docs/a.md")));
         // `open` answers the fault by opening the new file and refreshing it.
         let opened = open(&ctx, false).unwrap();
-        assert!(opened.stale.is_none());
+        assert_eq!(opened.stale, None);
         assert_ne!(build_of(&opened.conn).unwrap(), old_build);
         assert!(!ctx.dir.join("index.db-journal").exists());
     }
