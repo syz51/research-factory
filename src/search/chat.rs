@@ -694,6 +694,21 @@ fn open_sqlite_ro(path: &Path) -> Result<Option<Connection>, String> {
     }
 }
 
+/// Returns whether a JSON metadata field carries a non-empty, truthy value.
+///
+/// Treats missing values, `null`, `false`, empty/whitespace strings, empty
+/// arrays, and empty objects as absent so falsy/empty optional fields do not
+/// misclassify real user messages as automated or compacted.
+fn is_present_json(v: Option<&Value>) -> bool {
+    match v {
+        None | Some(Value::Null) | Some(Value::Bool(false)) => false,
+        Some(Value::String(s)) => !s.trim().is_empty(),
+        Some(Value::Array(a)) => !a.is_empty(),
+        Some(Value::Object(m)) => !m.is_empty(),
+        Some(Value::Bool(true) | Value::Number(_)) => true,
+    }
+}
+
 /// Loads user messages for a rotated Antigravity session from T3's
 /// `orchestration_v2_projection_turn_items` table (`type = 'user_message'`).
 fn load_turn_items(s: &SessionDoc, file: &Path, thread_id: &str) -> Result<Option<Loaded>, String> {
@@ -731,17 +746,18 @@ fn load_turn_items(s: &SessionDoc, file: &Path, thread_id: &str) -> Result<Optio
         let Ok(payload) = serde_json::from_str::<Value>(&payload_json) else {
             continue;
         };
-        if payload.get("idleCompaction").is_some_and(|v| !v.is_null()) {
+        if is_present_json(payload.get("idleCompaction")) {
             *dropped.entry("compaction").or_default() += 1;
             continue;
         }
-        let automated = payload.get("scheduledTaskId").is_some_and(|v| !v.is_null())
-            || payload.get("senderThreadId").is_some_and(|v| !v.is_null())
-            || payload.get("linkedSender").is_some_and(|v| !v.is_null())
+        let automated = is_present_json(payload.get("scheduledTaskId"))
+            || is_present_json(payload.get("senderThreadId"))
+            || is_present_json(payload.get("linkedSender"))
             || payload
                 .get("createdBy")
                 .and_then(Value::as_str)
-                .is_some_and(|by| by != "user");
+                .map(str::trim)
+                .is_some_and(|by| !by.is_empty() && by != "user");
         if automated {
             *dropped.entry("brief").or_default() += 1;
             continue;
@@ -1739,6 +1755,229 @@ mod tests {
         assert_eq!(
             loaded.row.info,
             Some(json!({"left_out": {"brief": 2, "compaction": 1, "short": 1}}))
+        );
+    }
+
+    #[test]
+    fn is_present_json_treats_falsy_and_empty_values_as_absent() {
+        assert!(!is_present_json(None));
+        for absent in [
+            json!(null),
+            json!(false),
+            json!(""),
+            json!("   \t\n "),
+            json!([]),
+            json!({}),
+        ] {
+            assert!(!is_present_json(Some(&absent)), "expected absent: {absent}");
+        }
+        for present in [
+            json!(true),
+            json!(0),
+            json!(1),
+            json!("sched-1"),
+            json!(" a "),
+            json!([1]),
+            json!({"reason": "idle"}),
+        ] {
+            assert!(
+                is_present_json(Some(&present)),
+                "expected present: {present}"
+            );
+        }
+    }
+
+    #[test]
+    fn turn_items_sqlite_keeps_falsy_or_empty_metadata_and_filters_truthy() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("statev2.sqlite");
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE orchestration_v2_projection_turn_items (
+                turn_item_id TEXT PRIMARY KEY,
+                thread_id TEXT NOT NULL,
+                ordinal INTEGER NOT NULL,
+                type TEXT NOT NULL,
+                status TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                payload_json TEXT NOT NULL
+            );",
+        )
+        .unwrap();
+        let rows = [
+            // Kept: falsy/empty metadata and empty/whitespace/trimmed-user createdBy
+            (
+                "ti-1",
+                1,
+                json!({
+                    "createdBy": "user",
+                    "idleCompaction": false,
+                    "text": "Keep user turn when idleCompaction is false."
+                }),
+            ),
+            (
+                "ti-2",
+                2,
+                json!({
+                    "createdBy": "user",
+                    "idleCompaction": null,
+                    "scheduledTaskId": "",
+                    "senderThreadId": "   ",
+                    "linkedSender": {},
+                    "text": "Keep user turn with null and empty metadata."
+                }),
+            ),
+            (
+                "ti-3",
+                3,
+                json!({
+                    "createdBy": "user",
+                    "idleCompaction": [],
+                    "scheduledTaskId": false,
+                    "senderThreadId": [],
+                    "linkedSender": false,
+                    "text": "Keep user turn with empty arrays and false booleans."
+                }),
+            ),
+            (
+                "ti-4",
+                4,
+                json!({
+                    "createdBy": "",
+                    "text": "Keep user turn when createdBy is empty."
+                }),
+            ),
+            (
+                "ti-5",
+                5,
+                json!({
+                    "createdBy": "   \t ",
+                    "text": "Keep user turn when createdBy is whitespace."
+                }),
+            ),
+            (
+                "ti-6",
+                6,
+                json!({
+                    "createdBy": " user ",
+                    "text": "Keep user turn when createdBy trims to user."
+                }),
+            ),
+            (
+                "ti-7",
+                7,
+                json!({
+                    "idleCompaction": "",
+                    "scheduledTaskId": {},
+                    "senderThreadId": null,
+                    "linkedSender": [],
+                    "text": "Keep user turn with omitted createdBy and empty fields."
+                }),
+            ),
+            // Filtered: truthy/non-empty metadata and non-user createdBy
+            (
+                "ti-8",
+                8,
+                json!({
+                    "createdBy": "user",
+                    "idleCompaction": true,
+                    "text": "Drop idleCompaction boolean true."
+                }),
+            ),
+            (
+                "ti-9",
+                9,
+                json!({
+                    "createdBy": "user",
+                    "idleCompaction": {"reason": "idle"},
+                    "text": "Drop idleCompaction non-empty object."
+                }),
+            ),
+            (
+                "ti-10",
+                10,
+                json!({
+                    "createdBy": "user",
+                    "scheduledTaskId": "sched-2",
+                    "text": "Drop non-empty scheduledTaskId."
+                }),
+            ),
+            (
+                "ti-11",
+                11,
+                json!({
+                    "createdBy": "user",
+                    "senderThreadId": "t-parent",
+                    "text": "Drop non-empty senderThreadId."
+                }),
+            ),
+            (
+                "ti-12",
+                12,
+                json!({
+                    "createdBy": "user",
+                    "linkedSender": {"threadId": "t-linked"},
+                    "text": "Drop non-empty linkedSender."
+                }),
+            ),
+            (
+                "ti-13",
+                13,
+                json!({
+                    "createdBy": "agent",
+                    "text": "Drop createdBy agent."
+                }),
+            ),
+            (
+                "ti-14",
+                14,
+                json!({
+                    "createdBy": " system ",
+                    "text": "Drop trimmed non-user createdBy."
+                }),
+            ),
+        ];
+        for (id, ord, payload) in rows {
+            conn.execute(
+                "INSERT INTO orchestration_v2_projection_turn_items \
+                 (turn_item_id, thread_id, ordinal, type, status, updated_at, payload_json) \
+                 VALUES (?1, 't-presence', ?2, 'user_message', 'completed', '2026-12-31T00:00:00Z', ?3)",
+                rusqlite::params![id, ord, payload.to_string()],
+            )
+            .unwrap();
+        }
+        drop(conn);
+
+        let doc = SessionDoc {
+            title: Some("Presence check thread".into()),
+            start: Some("2026-12-31T10:00:00Z".into()),
+            listed: "/tmp/statev2.sqlite".into(),
+            source: SessionSource::TurnItems {
+                file: db,
+                thread_id: "t-presence".into(),
+            },
+        };
+        let loaded = load_session(&doc).unwrap().unwrap();
+        let kept: Vec<(usize, &str)> = loaded
+            .units
+            .iter()
+            .map(|u| (u.start, u.body.as_str()))
+            .collect();
+        assert_eq!(
+            kept,
+            [
+                (1, "Keep user turn when idleCompaction is false."),
+                (2, "Keep user turn with null and empty metadata."),
+                (3, "Keep user turn with empty arrays and false booleans."),
+                (4, "Keep user turn when createdBy is empty."),
+                (5, "Keep user turn when createdBy is whitespace."),
+                (6, "Keep user turn when createdBy trims to user."),
+                (7, "Keep user turn with omitted createdBy and empty fields."),
+            ]
+        );
+        assert_eq!(
+            loaded.row.info,
+            Some(json!({"left_out": {"brief": 5, "compaction": 2}}))
         );
     }
 
