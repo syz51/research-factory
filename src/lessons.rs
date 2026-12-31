@@ -581,7 +581,7 @@ fn write_new(path: &Path, text: &str) -> Result<(), String> {
 /// read-modify-write operations so concurrent `lab lesson set`/`review` calls
 /// cannot race or lose history entries without leaving a lock file in the
 /// tracked `lessons/` directory.
-pub fn lock(project: &crate::config::Project) -> Result<std::fs::File, String> {
+pub fn lock(project: &crate::config::Project) -> Result<crate::archive::FileLock, String> {
     crate::archive::acquire_lock(
         &project.state_dir.join("lab").join("lessons.lock"),
         std::time::Duration::from_secs(30),

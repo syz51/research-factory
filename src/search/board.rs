@@ -22,6 +22,7 @@ use std::time::{Duration, Instant, SystemTime};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::archive::FileLock;
 use crate::config::Project;
 use crate::lesson_loop::{Ended, wait_for};
 
@@ -138,12 +139,13 @@ pub fn start(project: &Project, dir: &Path) -> Result<Refresh, String> {
     if last_error(dir).is_some_and(|(_, ago)| ago < RETRY_AFTER) {
         return Ok(Refresh::Waiting);
     }
-    let mut lock = open_lock(dir)?;
-    match lock.try_lock() {
+    let file = open_lock(dir)?;
+    match file.try_lock() {
         Ok(()) => {}
         Err(TryLockError::WouldBlock) => return Ok(Refresh::Running),
         Err(TryLockError::Error(e)) => return Err(format!("board.lock: {e}")),
     }
+    let lock = FileLock::new(file);
     let log_path = dir.join("board.log");
     let log = File::create(&log_path).map_err(|e| format!("{}: {e}", log_path.display()))?;
     let err = log.try_clone().map_err(|e| e.to_string())?;
@@ -155,7 +157,10 @@ pub fn start(project: &Project, dir: &Path) -> Result<Refresh, String> {
     }
     // The child's standard input is the locked file: the lock belongs to the
     // open file, so it stays held while the child runs, and ends with it.
-    let held = lock.try_clone().map_err(|e| format!("board.lock: {e}"))?;
+    let held = lock
+        .file()
+        .try_clone()
+        .map_err(|e| format!("board.lock: {e}"))?;
     let mut child = cmd
         .args(["search", "--refresh-board", "--board-child"])
         .current_dir(&project.root)
@@ -165,7 +170,10 @@ pub fn start(project: &Project, dir: &Path) -> Result<Refresh, String> {
         .process_group(0)
         .spawn()
         .map_err(|e| format!("{} did not start: {e}", exe.display()))?;
-    note_holder(&mut lock, child.id());
+    // Ownership of the lock passed to the child via its stdin; close our copy
+    // without calling unlock() on the shared open file description.
+    let mut file = lock.into_file();
+    note_holder(&mut file, child.id());
     // Reap it, so a long-lived `lab mcp` leaves no zombie behind.
     std::thread::spawn(move || child.wait());
     Ok(Refresh::Started)
@@ -210,16 +218,17 @@ pub fn refresh(project: &Project, child: bool) -> Result<Option<Refreshed>, Stri
         }
         None
     } else {
-        let mut lock = open_lock(&dir)?;
-        match lock.try_lock() {
+        let file = open_lock(&dir)?;
+        match file.try_lock() {
             Ok(()) => {}
             Err(TryLockError::WouldBlock) => {
                 eprintln!("lab: waiting for the running board refresh");
-                lock.lock().map_err(|e| format!("board.lock: {e}"))?;
+                file.lock().map_err(|e| format!("board.lock: {e}"))?;
             }
             Err(TryLockError::Error(e)) => return Err(format!("board.lock: {e}")),
         }
-        note_holder(&mut lock, std::process::id());
+        let mut lock = FileLock::new(file);
+        note_holder(lock.file_mut(), std::process::id());
         Some(lock)
     };
     let started = Instant::now();

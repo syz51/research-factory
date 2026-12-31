@@ -34,8 +34,16 @@ fn read(dir: &Path, rel: &str) -> String {
 
 const LOCK: &str = ".research/lab/loop/lock";
 
+struct LockGuard(std::fs::File);
+
+impl Drop for LockGuard {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 /// Takes the loop's lock as another loop would, or `None` while a loop holds it.
-fn take_lock(dir: &Path) -> Option<std::fs::File> {
+fn take_lock(dir: &Path) -> Option<LockGuard> {
     let path = dir.join(LOCK);
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     let f = std::fs::OpenOptions::new()
@@ -46,7 +54,7 @@ fn take_lock(dir: &Path) -> Option<std::fs::File> {
         .open(path)
         .unwrap();
     match f.try_lock() {
-        Ok(()) => Some(f),
+        Ok(()) => Some(LockGuard(f)),
         Err(std::fs::TryLockError::WouldBlock) => None,
         Err(std::fs::TryLockError::Error(e)) => panic!("lock: {e}"),
     }

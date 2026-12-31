@@ -192,7 +192,7 @@ fn canonical_key(path: &Path) -> String {
 }
 
 /// A file that holds an exclusive lock until it is dropped.
-fn lock(path: &Path) -> Result<File, String> {
+fn lock(path: &Path) -> Result<super::FileLock, String> {
     let err = |e: std::io::Error| format!("{}: {e}", path.display());
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
@@ -203,7 +203,7 @@ fn lock(path: &Path) -> Result<File, String> {
         .open(path)
         .map_err(err)?;
     file.lock().map_err(err)?;
-    Ok(file)
+    Ok(super::FileLock::new(file))
 }
 
 fn load_reserved(path: &Path, now: jiff::Timestamp) -> Result<Loaded, String> {

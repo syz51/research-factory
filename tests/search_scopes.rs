@@ -1302,7 +1302,10 @@ fn refresh_ended(d: &Path) -> bool {
             .read(true)
             .write(true)
             .open(&path);
-        if file.is_ok_and(|f| f.try_lock().is_ok()) {
+        if let Ok(f) = file
+            && f.try_lock().is_ok()
+        {
+            let _ = f.unlock();
             return true;
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
