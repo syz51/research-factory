@@ -2,6 +2,12 @@
 
 Notable changes to `research-factory` (`lab`), in reverse chronological order.
 
+## 0.29.2 — 2027-01-01
+
+- `lab check`, `lab loop`, and concurrency: use unique atomic staging files with error cleanup in `Baseline::save` and check-run storage (`#135`), explicitly unlock `flock` `FileLock` guards on `Drop` across archive, index, board, lessons, retro, thesaurus, and loop locks (`#130`), bound `lab loop` notify stdin writer drain to the shared post-exit deadline (`#131`), and kill subprocess process groups when post-exit pipe drain expires in `lab check`, `lab loop`, and `lab search` board refresh (`#133`).
+- `lab search`: align T3 `turn_items` presence checks with `agentprof` (`#129`).
+- Docs & CI: add Day-0 `AGENTS.md` and Tier-1 public-repository hygiene check in CI (`#128`), sync the `papers` unreadable text state contract in `docs/interfaces.md` (`#132`), and add a note on untested Claude integrations in `README.md` and `SKILL.md` (`#134`).
+
 ## 0.29.1 — 2026-12-30
 
 - `lab search`: index headless Antigravity ACP transcripts and `transcript.segments` (`#121`), index surviving plain-JSONL segments of incomplete sessions while skipping `.zst` segments (`#124`), filter Stop-hook and Wake-up-hook prompts in the `sessions` scope (`#123`), strip chained T3 instruction envelopes in Antigravity transcripts (`#122`) and T3 envelopes/boilerplate in Claude Code and Codex transcripts (`#125`), single-source Traditional→Simplified Han folding from `claimcheck::script::fold` (removing the duplicate `src/search/han_fold.txt` table), and lock `retro.json` and thesaurus writes against parallel writers (`#126`, `research-factory-419`).
