@@ -1485,12 +1485,8 @@ impl Baseline {
 
     pub fn save(&self, project: &Project) -> Result<(), String> {
         let path = project.baseline_path();
-        let dir = path.parent().unwrap_or(Path::new("."));
-        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-        let tmp = dir.join(format!(".baseline-{}.tmp", std::process::id()));
         let body = serde_json::to_string_pretty(self).map_err(|e| e.to_string())? + "\n";
-        std::fs::write(&tmp, body).map_err(|e| format!("{}: {e}", tmp.display()))?;
-        std::fs::rename(&tmp, &path).map_err(|e| format!("{}: {e}", path.display()))
+        crate::archive::write_atomically(&path, body.as_bytes())
     }
 }
 
@@ -1502,7 +1498,6 @@ fn store(
     measures: &[MeasureItem],
 ) -> Result<PathBuf, String> {
     let dir = project.checks_dir();
-    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let stamp = jiff::Timestamp::now()
         .strftime("%Y%m%dT%H%M%S%.3fZ")
         .to_string();
@@ -1513,11 +1508,31 @@ fn store(
     for m in measures {
         body += &(serde_json::to_string(m).map_err(|e| e.to_string())? + "\n");
     }
-    let tmp = dir.join(format!(".{stamp}-{}.tmp", std::process::id()));
-    let mut file = std::fs::File::create(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
-    file.write_all(body.as_bytes())
-        .and_then(|()| file.sync_all())
+    write_staged_run(&dir, &stamp, |file| {
+        file.write_all(body.as_bytes())?;
+        file.sync_all()
+    })
+}
+
+fn write_staged_run(
+    dir: &Path,
+    stamp: &str,
+    write_stage: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = dir.join(format!(".{stamp}-{}-{seq}.tmp", std::process::id()));
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
         .map_err(|e| format!("{}: {e}", tmp.display()))?;
+    if let Err(e) = write_stage(&mut file) {
+        drop(file);
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("{}: {e}", tmp.display()));
+    }
     drop(file);
     let mut result = Err(format!(
         "{}: could not allocate a run file name",
@@ -1542,8 +1557,16 @@ fn store(
             }
         }
     }
-    std::fs::remove_file(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
-    result
+    match result {
+        Ok(path) => {
+            std::fs::remove_file(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
+            Ok(path)
+        }
+        Err(err) => {
+            let _ = std::fs::remove_file(&tmp);
+            Err(err)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2200,6 +2223,167 @@ Body.
             history(&p).unwrap().len(),
             1,
             "--no-store must not add a stored run"
+        );
+    }
+
+    fn tmp_entries(dir: &Path) -> Vec<PathBuf> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|e| {
+                let p = e.unwrap().path();
+                p.extension().is_some_and(|ext| ext == "tmp").then_some(p)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn baseline_save_leaves_no_tmp_files_on_success_or_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = project(dir.path(), "");
+        let b = Baseline::load(&p).unwrap();
+        b.save(&p).unwrap();
+        assert!(p.baseline_path().is_file());
+        assert!(tmp_entries(p.baseline_path().parent().unwrap()).is_empty());
+
+        let fail_dir = tempfile::tempdir().unwrap();
+        let fail_project = project(fail_dir.path(), "");
+        std::fs::create_dir_all(fail_project.baseline_path()).unwrap();
+        let err = b.save(&fail_project).unwrap_err();
+        assert!(
+            err.contains(&fail_project.baseline_path().display().to_string()),
+            "expected rename failure on baseline path, got: {err}"
+        );
+        assert_eq!(
+            tmp_entries(fail_project.baseline_path().parent().unwrap()),
+            Vec::<PathBuf>::new(),
+            "failed Baseline::save must not leave staging .tmp files behind"
+        );
+    }
+
+    #[test]
+    fn store_back_to_back_runs_leave_no_tmp_files_and_preserve_existing() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = project(dir.path(), "");
+        let header = RunHeader {
+            schema: RUN_SCHEMA.into(),
+            at: "2027-01-01T00:00:00Z".into(),
+            commit: None,
+            dirty: None,
+            replayed: false,
+            checks: Vec::new(),
+        };
+
+        let mut paths = BTreeSet::new();
+        for _ in 0..5 {
+            let path = store(&p, &header, &[], &[]).unwrap();
+            assert!(Run::load(&path).is_ok());
+            assert!(
+                paths.insert(path),
+                "back-to-back store calls must produce distinct files"
+            );
+        }
+        assert!(tmp_entries(&p.checks_dir()).is_empty());
+
+        // Concurrent in-process calls with the exact same timestamp use distinct
+        // sequence-numbered staging files and never overwrite each other.
+        let same_stamp_dir = tempfile::tempdir().unwrap();
+        let stamp = "20270101T000000.000Z";
+        let created: Vec<PathBuf> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..4)
+                .map(|i| {
+                    let dir = same_stamp_dir.path();
+                    scope.spawn(move || {
+                        let body = format!("run-{i}\n");
+                        write_staged_run(dir, stamp, |file| {
+                            file.write_all(body.as_bytes())?;
+                            file.sync_all()
+                        })
+                        .unwrap()
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        let unique: BTreeSet<_> = created.iter().cloned().collect();
+        assert_eq!(unique.len(), 4);
+        let bodies: BTreeSet<_> = unique
+            .iter()
+            .map(|p| std::fs::read_to_string(p).unwrap())
+            .collect();
+        assert_eq!(
+            bodies,
+            ["run-0\n", "run-1\n", "run-2\n", "run-3\n"]
+                .into_iter()
+                .map(String::from)
+                .collect()
+        );
+        assert!(tmp_entries(same_stamp_dir.path()).is_empty());
+    }
+
+    #[test]
+    fn store_removes_staging_file_on_write_sync_and_hard_link_failures() {
+        let dir = tempfile::tempdir().unwrap();
+        let stamp = "20270101T000000.000Z";
+        let prefix = format!(".{stamp}-{}-", std::process::id());
+        let mut seen_seqs = Vec::new();
+        for _ in 0..2 {
+            let mut staged_name = None;
+            let err = write_staged_run(dir.path(), stamp, |file| {
+                file.write_all(b"partial")?;
+                let staged = tmp_entries(dir.path());
+                assert_eq!(staged.len(), 1);
+                staged_name = Some(
+                    staged[0]
+                        .file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .into_owned(),
+                );
+                Err(std::io::Error::other("simulated write/sync failure"))
+            })
+            .unwrap_err();
+            assert!(err.contains("simulated write/sync failure"), "{err}");
+            assert!(
+                tmp_entries(dir.path()).is_empty(),
+                "staging file must be removed when write/sync fails"
+            );
+            let name = staged_name.unwrap();
+            let seq: u64 = name
+                .strip_prefix(&prefix)
+                .and_then(|s| s.strip_suffix(".tmp"))
+                .unwrap_or_else(|| panic!("unexpected staging name: {name}"))
+                .parse()
+                .unwrap();
+            seen_seqs.push(seq);
+        }
+        assert!(
+            seen_seqs[1] > seen_seqs[0],
+            "staging sequence must increase monotonically: {seen_seqs:?}"
+        );
+
+        // Exhaust all 100 hard_link slots to exercise link-loop failure cleanup.
+        let full_dir = tempfile::tempdir().unwrap();
+        for n in 0..100 {
+            let candidate = full_dir.path().join(if n == 0 {
+                format!("{stamp}.jsonl")
+            } else {
+                format!("{stamp}-{n}.jsonl")
+            });
+            std::fs::write(&candidate, format!("existing-{n}\n")).unwrap();
+        }
+        let err = write_staged_run(full_dir.path(), stamp, |file| {
+            file.write_all(b"new-run\n")?;
+            file.sync_all()
+        })
+        .unwrap_err();
+        assert!(err.contains("could not allocate a run file name"), "{err}");
+        assert!(
+            tmp_entries(full_dir.path()).is_empty(),
+            "staging file must be removed when hard_link fails"
+        );
+        assert_eq!(
+            std::fs::read_to_string(full_dir.path().join(format!("{stamp}.jsonl"))).unwrap(),
+            "existing-0\n"
         );
     }
 }
