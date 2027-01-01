@@ -15,6 +15,8 @@ This repository holds the shared contracts, the `lab` CLI that ties the tools to
 
 The tools agree on three formats in [docs/interfaces.md](docs/interfaces.md): one `research.toml` per project, findings as `rf.finding/1` JSON Lines, and the reference registry as `rf.reference/1` JSON Lines. Every binary works standalone; `claimcheck` is the single shared library crate (linked by `papers` for card quote/number verification and by `lab` for OpenCC Han folding).
 
+> **Note on Claude support:** Read-only support for historical Claude transcripts (such as `lab search --in sessions` and `agentprof`) and existing Claude Code hook/skill snippets are kept as-is. The maintainer does not use Claude and does not intend to test anything using Claude; Claude-specific integrations and examples are untested, and users and contributors may use or adapt them as they see fit.
+
 ## Install `lab`
 
 Download a prebuilt binary (Linux `x86_64`/`aarch64`, macOS Apple Silicon/Intel) and verify `SHA256SUMS` from [GitHub Releases](https://github.com/syz51/research-factory/releases), or install from source with Rust 1.89 or later:
