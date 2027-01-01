@@ -77,6 +77,8 @@ Accuracy comes before speed. A value you cannot establish is reported as unknown
 
 `lab loop` runs the `[lab.loop] measure` commands (such as `agentprof scan`), evaluates every lesson and sends each new or changed signal to the `notify` command; `lab brief` shows its results. Keep it running at the start of each session and at the end of each turn using your harness's lifecycle hooks.
 
+> **Note on Claude Code:** The Claude Code hook, MCP, subagent, and guard snippets in this skill are kept as-is alongside read-only historical Claude transcript support (`lab search`, `agentprof`), but the maintainer does not use Claude and does not intend to test anything using Claude. Users and contributors may use or adapt them as they see fit.
+
 ### Antigravity (CLI, Orca, and T3)
 
 Commit `.agents/hooks.json` at the repository root. Hook commands run with `.agents/` as their working directory and must emit a JSON object (such as `{}`) on stdout (`SessionStart` and `Stop` use flat handler lists without a `matcher` wrapper):
