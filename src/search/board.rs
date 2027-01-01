@@ -24,10 +24,12 @@ use serde_json::Value;
 
 use crate::archive::FileLock;
 use crate::config::Project;
-use crate::lesson_loop::{Ended, wait_for};
+use crate::lesson_loop::{Ended, kill_process_group, wait_for};
 
 /// How long a refresh lets the export run.
 const REFRESH_TIMEOUT: Duration = Duration::from_secs(120);
+/// How long a refresh waits for stdout to close after the export exits.
+const EXPORT_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 /// After a failed refresh, a query starts the next one no sooner than this.
 pub const RETRY_AFTER: Duration = Duration::from_secs(60);
 const SCHEMA: &str = "rf.board-cache/1";
@@ -233,7 +235,7 @@ pub fn refresh(project: &Project, child: bool) -> Result<Option<Refreshed>, Stri
     };
     let started = Instant::now();
     let error_path = dir.join("board.error");
-    match export(project, &command, REFRESH_TIMEOUT) {
+    match export(project, &command, REFRESH_TIMEOUT, EXPORT_DRAIN_TIMEOUT) {
         Ok(tasks) => {
             let n = tasks.len();
             let text = serde_json::to_vec(&Stored {
@@ -274,9 +276,14 @@ pub fn refresh(project: &Project, child: bool) -> Result<Option<Refreshed>, Stri
 }
 
 /// Runs the board export and reads its JSON: an array of tasks, or an
-/// object with a `tasks` array. On timeout it kills the export's whole
-/// process group.
-fn export(project: &Project, command: &[String], timeout: Duration) -> Result<Vec<Value>, String> {
+/// object with a `tasks` array. On timeout, non-zero exit, or post-exit
+/// pipe drain expiry it kills the export's whole process group.
+fn export(
+    project: &Project,
+    command: &[String],
+    timeout: Duration,
+    drain_timeout: Duration,
+) -> Result<Vec<Value>, String> {
     let (program, args) = command.split_first().ok_or("the command is empty")?;
     let mut child = Command::new(project.resolve_program(program))
         .args(args)
@@ -287,29 +294,41 @@ fn export(project: &Project, command: &[String], timeout: Duration) -> Result<Ve
         .process_group(0)
         .spawn()
         .map_err(|e| format!("`{program}` did not start: {e}"))?;
+    let pgid = child.id();
     let mut stdout = child.stdout.take().expect("stdout is piped");
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let mut text = Vec::new();
         let _ = tx.send(stdout.read_to_end(&mut text).map(|_| text));
     });
-    let status = match wait_for(&mut child, timeout).map_err(|e| format!("`{program}`: {e}"))? {
-        Ended::TimedOut => {
+    let status = match wait_for(&mut child, timeout) {
+        Ok(Ended::TimedOut) => {
             return Err(format!(
                 "`{program}` did not finish in {} seconds",
                 timeout.as_secs()
             ));
         }
-        Ended::Exit(status) => status,
+        Ok(Ended::Exit(status)) => status,
+        Err(e) => {
+            if !kill_process_group(pgid) {
+                let _ = child.kill();
+            }
+            let _ = child.wait();
+            return Err(format!("`{program}`: {e}"));
+        }
     };
     if !status.success() {
+        kill_process_group(pgid);
         return Err(format!("`{program}` failed ({status})"));
     }
     // A program it started in the background may hold the output open.
-    let text = rx
-        .recv_timeout(Duration::from_secs(5))
-        .map_err(|_| format!("`{program}` exited, but its output stayed open"))?
-        .map_err(|e| format!("`{program}`: {e}"))?;
+    let text = match rx.recv_timeout(drain_timeout) {
+        Ok(res) => res.map_err(|e| format!("`{program}`: {e}"))?,
+        Err(_) => {
+            kill_process_group(pgid);
+            return Err(format!("`{program}` exited, but its output stayed open"));
+        }
+    };
     let value: Value = serde_json::from_slice(&text)
         .map_err(|e| format!("`{program}` did not print JSON: {e}"))?;
     match value {
@@ -347,5 +366,68 @@ mod tests {
         assert!(read(dir.path(), &["cat".to_string(), "b.json".to_string()]).is_none());
         std::fs::write(dir.path().join("board.json"), "not json").unwrap();
         assert!(read(dir.path(), &mine).is_none());
+    }
+
+    fn test_project(root: &Path) -> Project {
+        std::fs::write(root.join("research.toml"), "[project]\nname = \"demo\"\n").unwrap();
+        Project::discover(root, None).unwrap()
+    }
+
+    #[test]
+    fn export_kills_process_group_when_grandchild_holds_stdout_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = test_project(dir.path());
+        let pid_file = dir.path().join("grandchild.pid");
+        let script = format!(
+            "sleep 60 & echo $! > '{}'; printf '[]\\n'; exit 0",
+            pid_file.display()
+        );
+        let cmd = vec!["sh".into(), "-c".into(), script];
+
+        let start = Instant::now();
+        let err = export(
+            &project,
+            &cmd,
+            Duration::from_secs(10),
+            Duration::from_millis(200),
+        )
+        .unwrap_err();
+        let elapsed = start.elapsed();
+
+        assert!(
+            err.contains("output stayed open"),
+            "unexpected export error: {err}"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(180) && elapsed < Duration::from_secs(5),
+            "expected bounded drain timeout around 200 ms, took {elapsed:?}"
+        );
+        let grandchild = std::fs::read_to_string(&pid_file).unwrap();
+        let grandchild = grandchild.trim();
+        assert!(!grandchild.is_empty(), "grandchild pid was not recorded");
+        crate::lesson_loop::assert_process_gone(grandchild);
+    }
+
+    #[test]
+    fn export_kills_process_group_on_nonzero_exit() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = test_project(dir.path());
+        let pid_file = dir.path().join("grandchild.pid");
+        let script = format!("sleep 60 & echo $! > '{}'; exit 1", pid_file.display());
+        let cmd = vec!["sh".into(), "-c".into(), script];
+
+        let err = export(
+            &project,
+            &cmd,
+            Duration::from_secs(10),
+            Duration::from_millis(200),
+        )
+        .unwrap_err();
+
+        assert!(err.contains("failed"), "unexpected export error: {err}");
+        let grandchild = std::fs::read_to_string(&pid_file).unwrap();
+        let grandchild = grandchild.trim();
+        assert!(!grandchild.is_empty(), "grandchild pid was not recorded");
+        crate::lesson_loop::assert_process_gone(grandchild);
     }
 }

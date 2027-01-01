@@ -903,6 +903,8 @@ pub(crate) fn store_run(project: &Project, mut header: RunHeader, ran: Ran) -> R
 const MAX_VERSION_CHARS: usize = 200;
 /// How long a version command may run.
 const VERSION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+/// How long to drain stdout after a version command exits.
+const VERSION_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 /// Programs whose `--version` names an interpreter, not the checker it runs.
 /// Names starting with `python` count too, such as `python3.12`.
 const INTERPRETERS: &[&str] = &[
@@ -932,7 +934,7 @@ fn version_command(spec: &CheckSpec) -> Option<Vec<String>> {
 /// warning on stderr.
 fn version(project: &Project, root: &Path, spec: &CheckSpec) -> Option<String> {
     let argv = version_command(spec)?;
-    version_of(project, root, &argv)
+    version_of(project, root, &argv, VERSION_DRAIN_TIMEOUT)
         .map_err(|e| {
             eprintln!(
                 "lab: check `{}`: no version from `{}`: {e}; set `version` in its \
@@ -944,7 +946,12 @@ fn version(project: &Project, root: &Path, spec: &CheckSpec) -> Option<String> {
         .ok()
 }
 
-fn version_of(project: &Project, root: &Path, argv: &[String]) -> Result<String, String> {
+fn version_of(
+    project: &Project,
+    root: &Path,
+    argv: &[String],
+    drain_timeout: std::time::Duration,
+) -> Result<String, String> {
     use std::io::Read as _;
     use std::os::unix::process::CommandExt as _;
     use std::process::Stdio;
@@ -957,27 +964,36 @@ fn version_of(project: &Project, root: &Path, argv: &[String]) -> Result<String,
         .process_group(0)
         .spawn()
         .map_err(|e| format!("could not start: {e}"))?;
+    let pgid = child.id();
     // A thread drains stdout, so a program that prints much never blocks on
     // a full pipe; one whose output a background process keeps open after it
-    // exits is given up on.
+    // exits is given up on and its process group is killed.
     let mut out = child.stdout.take().expect("stdout is piped");
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let mut bytes = Vec::new();
         let _ = tx.send(out.read_to_end(&mut bytes).map(|_| bytes));
     });
-    let status = match crate::lesson_loop::wait_for(&mut child, VERSION_TIMEOUT)
-        .map_err(|e| e.to_string())?
-    {
-        crate::lesson_loop::Ended::Exit(status) => status,
-        crate::lesson_loop::Ended::TimedOut => {
+    let status = match crate::lesson_loop::wait_for(&mut child, VERSION_TIMEOUT) {
+        Ok(crate::lesson_loop::Ended::Exit(status)) => status,
+        Ok(crate::lesson_loop::Ended::TimedOut) => {
             return Err(format!("timed out after {} s", VERSION_TIMEOUT.as_secs()));
         }
+        Err(e) => {
+            if !crate::lesson_loop::kill_process_group(pgid) {
+                let _ = child.kill();
+            }
+            let _ = child.wait();
+            return Err(e.to_string());
+        }
     };
-    let stdout = match rx.recv_timeout(std::time::Duration::from_secs(2)) {
+    let stdout = match rx.recv_timeout(drain_timeout) {
         Ok(Ok(bytes)) => String::from_utf8_lossy(&bytes).into_owned(),
         Ok(Err(e)) => return Err(format!("its output: {e}")),
-        Err(_) => return Err("its output stayed open after it exited".into()),
+        Err(_) => {
+            crate::lesson_loop::kill_process_group(pgid);
+            return Err("its output stayed open after it exited".into());
+        }
     };
     if !status.success() {
         return Err(format!("it exited with {status}"));
@@ -1981,23 +1997,35 @@ Body.
     }
 
     fn assert_process_gone(pid: &str) {
-        let start = Instant::now();
-        loop {
-            let alive = Command::new("/bin/kill")
-                .args(["-0", pid])
-                .stderr(std::process::Stdio::null())
-                .status()
-                .unwrap()
-                .success();
-            if !alive {
-                break;
-            }
-            assert!(
-                start.elapsed() < std::time::Duration::from_secs(5),
-                "process {pid} survived"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
+        crate::lesson_loop::assert_process_gone(pid);
+    }
+
+    #[test]
+    fn version_of_kills_process_group_when_grandchild_holds_stdout_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = project(dir.path(), "");
+        let pid_file = dir.path().join("grandchild.pid");
+        let script = format!(
+            "sleep 60 & echo $! > '{}'; echo 1.2.3; exit 0",
+            pid_file.display()
+        );
+        let argv = vec!["sh".into(), "-c".into(), script];
+
+        let started = Instant::now();
+        let err =
+            version_of(&p, &p.root, &argv, std::time::Duration::from_millis(200)).unwrap_err();
+        let elapsed = started.elapsed();
+
+        assert_eq!(err, "its output stayed open after it exited");
+        assert!(
+            elapsed >= std::time::Duration::from_millis(180)
+                && elapsed < std::time::Duration::from_secs(5),
+            "expected bounded drain timeout around 200 ms, took {elapsed:?}"
+        );
+        let grandchild = std::fs::read_to_string(&pid_file).unwrap();
+        let grandchild = grandchild.trim();
+        assert!(!grandchild.is_empty(), "grandchild pid was not recorded");
+        assert_process_gone(grandchild);
     }
 
     #[test]
