@@ -358,6 +358,7 @@ fn notify_with_timeouts(
         .process_group(0)
         .spawn()
         .map_err(|e| format!("could not start `{}`: {e}", argv[0]))?;
+    let pgid = child.id();
     let mut stdin = child.stdin.take().expect("stdin is piped");
     let mut stdout = child.stdout.take().expect("stdout is piped");
     let mut stderr = child.stderr.take().expect("stderr is piped");
@@ -379,7 +380,16 @@ fn notify_with_timeouts(
         let _ = stderr.read_to_end(&mut buf);
         let _ = tx.send(NotifyPipe::Stderr(buf));
     });
-    let ended = wait_for(&mut child, timeout).map_err(|e| e.to_string())?;
+    let ended = match wait_for(&mut child, timeout) {
+        Ok(ended) => ended,
+        Err(e) => {
+            if !kill_process_group(pgid) {
+                let _ = child.kill();
+            }
+            let _ = child.wait();
+            return Err(e.to_string());
+        }
+    };
     // A process the notify command left running may hold the pipes open;
     // share one post-exit drain deadline across stdin, stdout, and stderr.
     let deadline = Instant::now() + drain_timeout;
@@ -387,18 +397,28 @@ fn notify_with_timeouts(
     let mut out = None;
     let mut err = None;
     let mut disconnected = false;
+    let mut drain_timed_out = false;
     while stdin_result.is_none() || out.is_none() || err.is_none() {
         let remaining = deadline.saturating_duration_since(Instant::now());
         match rx.recv_timeout(remaining) {
             Ok(NotifyPipe::Stdin(r)) => stdin_result = Some(r),
             Ok(NotifyPipe::Stdout(b)) => out = Some(b),
             Ok(NotifyPipe::Stderr(b)) => err = Some(b),
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => break,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                drain_timed_out = true;
+                break;
+            }
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                 disconnected = true;
                 break;
             }
         }
+    }
+    if drain_timed_out {
+        // A leftover process in the group still holds stdin, stdout, or stderr
+        // open after the notify command exited; kill the group so it neither
+        // outlives `lab loop` nor keeps the pipe threads blocked.
+        kill_process_group(pgid);
     }
     match stdin_result {
         Some(Ok(())) => {}
@@ -790,6 +810,29 @@ fn summary(r: &Record, sigs: &[Signal]) -> String {
 }
 
 #[cfg(test)]
+pub(crate) fn assert_process_gone(pid: &str) {
+    let start = Instant::now();
+    loop {
+        let alive = Command::new("/bin/kill")
+            .args(["-0", pid])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap()
+            .success();
+        if !alive {
+            break;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "process {pid} survived"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -841,24 +884,8 @@ mod tests {
             .unwrap()
             .trim()
             .to_string();
-        // Signal 0 only checks for the process; allow a moment for the kill to land.
-        let start = Instant::now();
-        loop {
-            let alive = Command::new("/bin/kill")
-                .args(["-0", &grandchild])
-                .stderr(Stdio::null())
-                .status()
-                .unwrap()
-                .success();
-            if !alive {
-                break;
-            }
-            assert!(
-                start.elapsed() < Duration::from_secs(5),
-                "grandchild survived"
-            );
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        assert!(!grandchild.is_empty(), "grandchild pid was not recorded");
+        assert_process_gone(&grandchild);
     }
 
     #[test]
@@ -886,23 +913,6 @@ mod tests {
                 rotated.starts_with("MARKER-OLD\n"),
                 "round {round} lost old log generation"
             );
-        }
-    }
-
-    struct KillPidFileOnDrop(PathBuf);
-
-    impl Drop for KillPidFileOnDrop {
-        fn drop(&mut self) {
-            if let Ok(text) = std::fs::read_to_string(&self.0) {
-                for pid in text.split_whitespace() {
-                    let _ = Command::new("/bin/kill")
-                        .args(["-KILL", pid])
-                        .stdin(Stdio::null())
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .status();
-                }
-            }
         }
     }
 
@@ -934,7 +944,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let project = test_project(dir.path());
         let pid_file = dir.path().join("grandchild.pid");
-        let _cleanup = KillPidFileOnDrop(pid_file.clone());
         let log_path = dir.path().join("loop.log");
         let mut log = std::fs::File::create(&log_path).unwrap();
 
@@ -978,6 +987,10 @@ mod tests {
             ),
             "expected stdin drain timeout in log:\n{log_text}"
         );
+        let grandchild = std::fs::read_to_string(&pid_file).unwrap();
+        let grandchild = grandchild.trim();
+        assert!(!grandchild.is_empty(), "grandchild pid was not recorded");
+        assert_process_gone(grandchild);
     }
 
     #[test]
@@ -985,7 +998,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let project = test_project(dir.path());
         let pid_file = dir.path().join("grandchild.pid");
-        let _cleanup = KillPidFileOnDrop(pid_file.clone());
         let log_path = dir.path().join("loop.log");
         let mut log = std::fs::File::create(&log_path).unwrap();
 
@@ -1022,5 +1034,15 @@ mod tests {
             elapsed < Duration::from_millis(2300),
             "expected single shared deadline (1500 ms), not per-iteration timeouts (>= 2500 ms); took {elapsed:?}"
         );
+        let pids_text = std::fs::read_to_string(&pid_file).unwrap();
+        let pids: Vec<&str> = pids_text.split_whitespace().collect();
+        assert_eq!(
+            pids.len(),
+            2,
+            "expected 2 grandchild pids, got: {pids_text}"
+        );
+        for pid in pids {
+            assert_process_gone(pid);
+        }
     }
 }
