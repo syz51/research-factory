@@ -169,9 +169,7 @@ pub fn run(project: &Project, args: &Args, file: &Path) -> Result<ExitCode, Stri
         }
     }
     match &args.out {
-        Some(path) => {
-            std::fs::write(path, &out).map_err(|e| format!("{}: {e}", path.display()))?;
-        }
+        Some(path) => crate::archive::write_atomically(path, out.as_bytes())?,
         None => print!("{out}"),
     }
     eprintln!("lab: {} topic(s), {hits} hit(s) in the run.", topics.len());
@@ -270,5 +268,73 @@ mod tests {
     #[test]
     fn escapes_spaces_in_docids() {
         assert_eq!(docid("a b/c%d.md#L1-L2"), "a%20b/c%25d.md#L1-L2");
+    }
+
+    fn tmp_entries(dir: &Path) -> Vec<std::path::PathBuf> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|e| {
+                let p = e.unwrap().path();
+                p.file_name()
+                    .is_some_and(|n| n.to_string_lossy().ends_with(".tmp"))
+                    .then_some(p)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn run_out_writes_atomically_and_leaves_no_tmp_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("docs")).unwrap();
+        std::fs::write(
+            root.join("research.toml"),
+            "[project]\nname = \"demo\"\n\n[lab.archive]\nlinks = [\"docs/**/*.md\"]\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("docs/a.md"), "# Lynx\n\nThe lynx hunts.\n").unwrap();
+        let topics_path = root.join("topics.tsv");
+        std::fs::write(&topics_path, "T1\tlynx\n").unwrap();
+
+        let project = Project::discover(root, None).unwrap();
+        let out_dir = root.join("runs");
+        let out_path = out_dir.join("run.trec");
+        let mut args = Args {
+            query: Vec::new(),
+            limit: Some(5),
+            statuses: Vec::new(),
+            records: false,
+            json: false,
+            scopes: vec!["notes".into()],
+            explain: false,
+            rebuild: false,
+            graph: super::super::GraphArgs::default(),
+            run: Some(topics_path.clone()),
+            out: Some(out_path.clone()),
+            phrasings: false,
+            refresh_board: false,
+            board_child: false,
+        };
+
+        let code = run(&project, &args, &topics_path).unwrap();
+        assert_eq!(code, ExitCode::SUCCESS);
+        let written = std::fs::read_to_string(&out_path).unwrap();
+        assert!(
+            written.contains("T1 Q0 docs/a.md"),
+            "expected TREC hit in output: {written}"
+        );
+        assert!(tmp_entries(&out_dir).is_empty());
+
+        // Rename failure (non-empty directory at --out) cleans up its .tmp file.
+        let blocked = out_dir.join("blocked.trec");
+        std::fs::create_dir_all(&blocked).unwrap();
+        std::fs::write(blocked.join("keep"), "inside").unwrap();
+        args.out = Some(blocked.clone());
+        let err = run(&project, &args, &topics_path).unwrap_err();
+        assert!(
+            err.contains(&blocked.display().to_string()),
+            "expected target path in error: {err}"
+        );
+        assert!(tmp_entries(&out_dir).is_empty());
     }
 }

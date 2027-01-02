@@ -22,7 +22,7 @@ use std::time::{Duration, Instant, SystemTime};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::archive::FileLock;
+use crate::archive::{FileLock, write_atomically};
 use crate::config::Project;
 use crate::lesson_loop::{Ended, kill_process_group, wait_for};
 
@@ -245,13 +245,7 @@ pub fn refresh(project: &Project, child: bool) -> Result<Option<Refreshed>, Stri
             })
             .map_err(|e| e.to_string())?;
             let path = dir.join("board.json");
-            let tmp = dir.join(format!("board.json.{}.tmp", std::process::id()));
-            std::fs::write(&tmp, text)
-                .and_then(|()| std::fs::rename(&tmp, &path))
-                .map_err(|e| {
-                    let _ = std::fs::remove_file(&tmp);
-                    format!("{}: {e}", path.display())
-                })?;
+            write_atomically(&path, &text)?;
             match std::fs::remove_file(&error_path) {
                 Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
                     return Err(format!("{}: {e}", error_path.display()));
@@ -264,8 +258,8 @@ pub fn refresh(project: &Project, child: bool) -> Result<Option<Refreshed>, Stri
             }))
         }
         Err(why) => {
-            std::fs::write(&error_path, format!("{why}\n"))
-                .map_err(|e| format!("{}: {e}", error_path.display()))?;
+            let msg = format!("{why}\n");
+            write_atomically(&error_path, msg.as_bytes())?;
             let kept = match read(&dir, &command) {
                 Some(c) => format!("the cached copy from {} ago stays", age_text(c.age)),
                 None => "no cached copy exists".into(),
@@ -429,5 +423,91 @@ mod tests {
         let grandchild = grandchild.trim();
         assert!(!grandchild.is_empty(), "grandchild pid was not recorded");
         crate::lesson_loop::assert_process_gone(grandchild);
+    }
+
+    fn tmp_entries(dir: &Path) -> Vec<PathBuf> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|e| {
+                let p = e.unwrap().path();
+                p.file_name()
+                    .is_some_and(|n| n.to_string_lossy().ends_with(".tmp"))
+                    .then_some(p)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn refresh_writes_board_json_and_board_error_without_tmp_leftovers() {
+        let root = tempfile::tempdir().unwrap();
+        let config_with_export = |export: &str| {
+            std::fs::write(
+                root.path().join("research.toml"),
+                format!("[project]\nname = \"demo\"\n\n[lab.search]\nboard_export = {export}\n"),
+            )
+            .unwrap();
+            Project::discover(root.path(), None).unwrap()
+        };
+
+        // Successful refresh writes board.json atomically and leaves no .tmp files.
+        let ok_project = config_with_export(r#"["sh", "-c", "printf '[{\"id\":\"t-1\"}]\\n'"]"#);
+        let cache_dir = dir(&ok_project);
+        let refreshed = refresh(&ok_project, false).unwrap().unwrap();
+        assert_eq!(refreshed.tasks, 1);
+        let cmd = command(&ok_project).unwrap();
+        assert_eq!(read(&cache_dir, &cmd).unwrap().tasks.len(), 1);
+        assert!(tmp_entries(&cache_dir).is_empty());
+
+        // Failed refresh writes board.error atomically and leaves no .tmp files.
+        let fail_project = config_with_export(r#"["sh", "-c", "exit 1"]"#);
+        let err = refresh(&fail_project, false)
+            .err()
+            .expect("expected refresh failure");
+        assert!(err.contains("the board export failed"), "{err}");
+        let (msg, _) = last_error(&cache_dir).unwrap();
+        assert!(msg.contains("failed"), "{msg}");
+        assert!(tmp_entries(&cache_dir).is_empty());
+
+        // Rename failure on board.json (non-empty directory) cleans up its .tmp file.
+        let blocked_json = tempfile::tempdir().unwrap();
+        std::fs::write(
+            blocked_json.path().join("research.toml"),
+            "[project]\nname = \"demo\"\n\n[lab.search]\nboard_export = [\"sh\", \"-c\", \"printf '[]\\\\n'\"]\n",
+        )
+        .unwrap();
+        let blocked_json_project = Project::discover(blocked_json.path(), None).unwrap();
+        let blocked_json_dir = dir(&blocked_json_project);
+        let board_json_dir = blocked_json_dir.join("board.json");
+        std::fs::create_dir_all(&board_json_dir).unwrap();
+        std::fs::write(board_json_dir.join("keep"), "x").unwrap();
+        let err = refresh(&blocked_json_project, false)
+            .err()
+            .expect("expected rename failure on board.json");
+        assert!(
+            err.contains(&board_json_dir.display().to_string()),
+            "unexpected error: {err}"
+        );
+        assert!(tmp_entries(&blocked_json_dir).is_empty());
+
+        // Rename failure on board.error (non-empty directory) cleans up its .tmp file.
+        let blocked_err = tempfile::tempdir().unwrap();
+        std::fs::write(
+            blocked_err.path().join("research.toml"),
+            "[project]\nname = \"demo\"\n\n[lab.search]\nboard_export = [\"sh\", \"-c\", \"exit 1\"]\n",
+        )
+        .unwrap();
+        let blocked_err_project = Project::discover(blocked_err.path(), None).unwrap();
+        let blocked_err_dir = dir(&blocked_err_project);
+        let board_error_dir = blocked_err_dir.join("board.error");
+        std::fs::create_dir_all(&board_error_dir).unwrap();
+        std::fs::write(board_error_dir.join("keep"), "x").unwrap();
+        let err = refresh(&blocked_err_project, false)
+            .err()
+            .expect("expected rename failure on board.error");
+        assert!(
+            err.contains(&board_error_dir.display().to_string()),
+            "unexpected error: {err}"
+        );
+        assert!(tmp_entries(&blocked_err_dir).is_empty());
     }
 }
