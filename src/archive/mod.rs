@@ -357,21 +357,71 @@ impl Texts {
     }
 }
 
+/// Maximum number of sibling temporary file names to try when `create_new` hits
+/// `AlreadyExists`.
+const ATOMIC_WRITE_MAX_ATTEMPTS: usize = 128;
+
+fn staging_dir(path: &Path) -> &Path {
+    path.parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+}
+
 /// Writes through a temporary file in the same directory, then renames it.
 pub fn write_atomically(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    let dir = path.parent().unwrap_or(Path::new("."));
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    write_atomically_with(
+        path,
+        || SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        |file| {
+            use std::io::Write as _;
+            file.write_all(bytes)?;
+            file.sync_all()
+        },
+    )
+}
+
+fn write_atomically_with(
+    path: &Path,
+    mut next_seq: impl FnMut() -> u64,
+    write_stage: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+) -> Result<(), String> {
+    let dir = staging_dir(path);
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let name = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp = dir.join(format!(".{name}.{}.{seq}.tmp", std::process::id()));
-    if let Err(e) = std::fs::write(&tmp, bytes) {
+    let pid = std::process::id();
+    let mut staged = None;
+    for _ in 0..ATOMIC_WRITE_MAX_ATTEMPTS {
+        let seq = next_seq();
+        let candidate = dir.join(format!(".{name}.{pid}.{seq}.tmp"));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => {
+                staged = Some((candidate, file));
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("{}: {e}", candidate.display())),
+        }
+    }
+    let Some((tmp, mut file)) = staged else {
+        return Err(format!(
+            "{}: could not allocate a unique temporary file after {ATOMIC_WRITE_MAX_ATTEMPTS} attempts",
+            path.display()
+        ));
+    };
+    if let Err(e) = write_stage(&mut file) {
+        drop(file);
         let _ = std::fs::remove_file(&tmp);
         return Err(format!("{}: {e}", tmp.display()));
     }
+    drop(file);
     if let Err(e) = std::fs::rename(&tmp, path) {
         let _ = std::fs::remove_file(&tmp);
         return Err(format!("{}: {e}", path.display()));
@@ -1151,5 +1201,167 @@ mod tests {
         drop(child_fd);
         probe.try_lock().unwrap();
         probe.unlock().unwrap();
+    }
+
+    fn tmp_entries(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+        let mut entries: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|e| {
+                let p = e.unwrap().path();
+                p.file_name()
+                    .is_some_and(|n| n.to_string_lossy().ends_with(".tmp"))
+                    .then_some(p)
+            })
+            .collect();
+        entries.sort();
+        entries
+    }
+
+    #[test]
+    fn write_atomically_retries_on_already_exists_and_preserves_sentinel() {
+        use std::io::Write as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("manifest.json");
+        let pid = std::process::id();
+        let sentinel0 = dir.path().join(format!(".manifest.json.{pid}.0.tmp"));
+        let sentinel1 = dir.path().join(format!(".manifest.json.{pid}.1.tmp"));
+        std::fs::write(&sentinel0, "sentinel-0").unwrap();
+        std::fs::write(&sentinel1, "sentinel-1").unwrap();
+
+        let mut next = 0u64;
+        super::write_atomically_with(
+            &target,
+            || {
+                let seq = next;
+                next += 1;
+                seq
+            },
+            |file| {
+                file.write_all(b"fresh-payload")?;
+                file.sync_all()
+            },
+        )
+        .unwrap();
+
+        assert_eq!(next, 3);
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "fresh-payload");
+        assert_eq!(std::fs::read_to_string(&sentinel0).unwrap(), "sentinel-0");
+        assert_eq!(std::fs::read_to_string(&sentinel1).unwrap(), "sentinel-1");
+        let mut expected = vec![sentinel0, sentinel1];
+        expected.sort();
+        assert_eq!(tmp_entries(dir.path()), expected);
+    }
+
+    #[test]
+    fn write_atomically_fails_after_bounded_already_exists_retries() {
+        use std::io::Write as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("state.json");
+        let pid = std::process::id();
+        let sentinel = dir.path().join(format!(".state.json.{pid}.7.tmp"));
+        std::fs::write(&sentinel, "do-not-clobber").unwrap();
+
+        let mut attempts = 0usize;
+        let err = super::write_atomically_with(
+            &target,
+            || {
+                attempts += 1;
+                7
+            },
+            |file| {
+                file.write_all(b"unreachable")?;
+                file.sync_all()
+            },
+        )
+        .unwrap_err();
+
+        assert_eq!(attempts, super::ATOMIC_WRITE_MAX_ATTEMPTS);
+        assert!(
+            err.contains(&target.display().to_string()),
+            "expected target path in error: {err}"
+        );
+        assert!(
+            err.contains(&super::ATOMIC_WRITE_MAX_ATTEMPTS.to_string()),
+            "expected attempt bound in error: {err}"
+        );
+        assert!(!target.exists());
+        assert_eq!(
+            std::fs::read_to_string(&sentinel).unwrap(),
+            "do-not-clobber"
+        );
+        assert_eq!(tmp_entries(dir.path()), vec![sentinel]);
+    }
+
+    #[test]
+    fn write_atomically_cleans_up_staged_tmp_on_write_and_rename_failures() {
+        use std::io::Write as _;
+
+        // Write/sync failure removes only the temp file we created and preserves
+        // any pre-existing colliding sentinel.
+        let write_dir = tempfile::tempdir().unwrap();
+        let write_target = write_dir.path().join("data.txt");
+        let pid = std::process::id();
+        let sentinel = write_dir.path().join(format!(".data.txt.{pid}.0.tmp"));
+        std::fs::write(&sentinel, "untouched").unwrap();
+
+        let mut next = 0u64;
+        let err = super::write_atomically_with(
+            &write_target,
+            || {
+                let seq = next;
+                next += 1;
+                seq
+            },
+            |file| {
+                file.write_all(b"partial")?;
+                Err(std::io::Error::other("simulated sync failure"))
+            },
+        )
+        .unwrap_err();
+
+        assert_eq!(next, 2);
+        assert!(err.contains("simulated sync failure"), "{err}");
+        assert!(!write_target.exists());
+        assert_eq!(std::fs::read_to_string(&sentinel).unwrap(), "untouched");
+        assert_eq!(tmp_entries(write_dir.path()), vec![sentinel]);
+
+        // Rename failure (non-empty directory at target path) removes our staged
+        // temp file and leaves zero .tmp leftovers.
+        let rename_dir = tempfile::tempdir().unwrap();
+        let rename_target = rename_dir.path().join("blocked");
+        std::fs::create_dir_all(&rename_target).unwrap();
+        std::fs::write(rename_target.join("keep"), "inside").unwrap();
+
+        let err = super::write_atomically(&rename_target, b"payload").unwrap_err();
+        assert!(
+            err.contains(&rename_target.display().to_string()),
+            "expected target path in error: {err}"
+        );
+        assert!(rename_target.is_dir());
+        assert_eq!(
+            std::fs::read_to_string(rename_target.join("keep")).unwrap(),
+            "inside"
+        );
+        assert!(tmp_entries(rename_dir.path()).is_empty());
+    }
+
+    #[test]
+    fn write_atomically_succeeds_without_tmp_leftovers_and_resolves_bare_parent() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("out.txt");
+        super::write_atomically(&target, b"v1").unwrap();
+        super::write_atomically(&target, b"v2").unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "v2");
+        assert!(tmp_entries(dir.path()).is_empty());
+        assert_eq!(
+            super::staging_dir(std::path::Path::new("out.trec")),
+            std::path::Path::new(".")
+        );
+        assert_eq!(
+            super::staging_dir(std::path::Path::new("runs/out.trec")),
+            std::path::Path::new("runs")
+        );
     }
 }
